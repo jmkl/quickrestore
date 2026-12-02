@@ -95,6 +95,12 @@ function connect() {
       case "copy":
         await copyLayerToClipboard();
         break;
+      case "batchplay":
+        await handleBatchPlay(msg);
+        break;
+      case "adjust":
+        queueAdjustment(msg);
+        break;
       case "abort":
         updateStatus("aborted");
         setProcessing(false);
@@ -923,6 +929,405 @@ async function copyPixelsToClipboard(colorArrayView, width, height) {
     },
     { commandName: "Copy image to clipboard" },
   );
+}
+
+// ----------------------------------------------------------- adjustment knobs
+// `batchplay:<channel>:<delta>` in the remapme config arrives here as
+// { type: "adjust", channel, delta, range? }. A knob only knows one step, so
+// the current value is read from the selected adjustment layer, bumped, clamped
+// and written back. Hue/Saturation and Color Balance are the supported kinds.
+
+// `step` is how much one detent moves the value; decimals keeps float steps
+// from drifting (exposure is in EV, offset is -0.5..0.5, gamma around 1).
+const ADJUST_CHANNELS = {
+  hue: { kind: "hueSaturation", key: "hue", min: -180, max: 180 },
+  saturation: { kind: "hueSaturation", key: "saturation", min: -100, max: 100 },
+  lightness: { kind: "hueSaturation", key: "lightness", min: -100, max: 100 },
+  cyanred: { kind: "colorBalance", index: 0 },
+  magentagreen: { kind: "colorBalance", index: 1 },
+  yellowblue: { kind: "colorBalance", index: 2 },
+  exposure: {
+    kind: "exposure",
+    key: "exposure",
+    min: -20,
+    max: 20,
+    step: 0.05,
+    decimals: 2,
+  },
+  offset: { kind: "exposure", key: "offset", min: -0.5, max: 0.5, step: 0.005, decimals: 3 },
+  gamma: {
+    kind: "exposure",
+    key: "gammaCorrection",
+    min: 0.01,
+    max: 9.99,
+    step: 0.05,
+    decimals: 2,
+  },
+};
+
+const BALANCE_LEVELS = {
+  shadows: "shadowLevels",
+  midtones: "midtoneLevels",
+  highlights: "highlightLevels",
+};
+
+// Encoder turns arrive faster than Photoshop commits a modal change, so steps
+// for the same knob are summed and applied together a moment later.
+let adjustPending = new Map();
+let adjustTimer = null;
+let adjustRunning = false;
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+// One detent -> `step` (!= 1 for the floating-point channels), rounded so the
+// values do not creep (0.05 + 0.05 + ... stays 0.15 and not 0.15000000000002).
+function stepped(info, before, delta) {
+  const step = info.step === undefined ? 1 : info.step;
+  const decimals = info.decimals || 0;
+  const scale = Math.pow(10, decimals);
+  const value = Math.round((before + delta * step) * scale) / scale;
+  return clamp(value, info.min, info.max);
+}
+
+function queueAdjustment(msg) {
+  const info = ADJUST_CHANNELS[msg.channel];
+  if (!info) return;
+  const range =
+    info.kind === "colorBalance"
+      ? BALANCE_LEVELS[msg.range] || "midtoneLevels"
+      : "master";
+  const key = msg.channel + "@" + range;
+  const prev = adjustPending.get(key);
+  adjustPending.set(key, {
+    info,
+    range,
+    channel: msg.channel,
+    delta: (prev ? prev.delta : 0) + (Number(msg.delta) || 0),
+  });
+  updateStatus(`knob ${msg.channel} ${msg.delta > 0 ? "+" : ""}${msg.delta}`);
+  if (adjustTimer) clearTimeout(adjustTimer);
+  adjustTimer = setTimeout(flushAdjustments, 40);
+}
+
+async function flushAdjustments() {
+  adjustTimer = null;
+  if (adjustRunning) return; // the running loop picks the pending steps up
+  adjustRunning = true;
+  try {
+    while (adjustPending.size) {
+      const batch = Array.from(adjustPending.values());
+      adjustPending.clear();
+      await applyAdjustments(batch);
+    }
+  } finally {
+    adjustRunning = false;
+  }
+}
+
+// Reads the selected adjustment layer's raw descriptor. Asking for the
+// `adjustment` property is what both Photoshop scripting examples and Alchemist
+// output use. For a Hue/Saturation layer it returns
+//   [ { adjustment: [ { _obj: "hueSaturation", presetKind, colorize }, ... ] } ]
+// where each entry is one channel (the first is master) and channel values are
+// omitted while they are 0. Color Balance puts its levels on the entry itself.
+async function getAdjustmentDescriptor() {
+  try {
+    const res = await action.batchPlay(
+      [
+        {
+          _obj: "get",
+          _target: [
+            { _property: "adjustment" },
+            { _ref: "layer", _enum: "ordinal", _value: "targetEnum" },
+          ],
+        },
+      ],
+      { synchronousExecution: true },
+    );
+    const out = res && res[0];
+    if (out && (out.adjustment !== undefined || shadowOrMidtones(out))) return out;
+  } catch (e) {
+
+    // No adjustment layer selected; fall through to the plain layer get.
+  }
+  try {
+    const res = await action.batchPlay(
+      [
+        {
+          _obj: "get",
+          _target: [
+            { _ref: "adjustmentLayer", _enum: "ordinal", _value: "targetEnum" },
+          ],
+        },
+      ],
+      { synchronousExecution: true },
+    );
+    return res && res[0];
+  } catch (e) {
+    return null;
+  }
+}
+
+async function applyAdjustments(batch) {
+  try {
+    await core.executeAsModal(
+      async () => {
+        for (const item of batch) {
+          // Re-read per step: the previous step already changed the layer.
+          const desc = await getAdjustmentDescriptor();
+          if (!desc) {
+            sendError("adjust: no adjustment layer selected");
+            return;
+          }
+          if (item.info.kind === "hueSaturation") await nudgeHueSat(desc, item);
+          else if (item.info.kind === "exposure") await nudgeExposure(desc, item);
+          else await nudgeColorBalance(desc, item);
+        }
+      },
+      { commandName: "Remap Adjustment" },
+    );
+  } catch (e) {
+    // Usually "modal state is already active": another QuickRestore operation
+    // is running. The step is dropped rather than retried, so the queue can
+    // never grow without bound, but the user gets to see why nothing moved.
+    sendError("adjust: " + (e && e.message ? e.message : e));
+  }
+}
+
+// The `adjustment` property read back for a Hue/Saturation layer is a list of
+// channel entries: the first is the master, the rest are reds/yellows/...
+// A default layer serialises the master as
+//   { _obj:"hueSaturation", presetKind, GeneratedPreset, colorize }
+// and only adds hue/saturation/lightness once they are not 0. Some builds nest
+// the values one level deeper ({ _obj:"hueSaturation", adjustment:[{hue,...}] }).
+// Writing needs the values under a `hueSatAdjustmentV2` entry instead — a
+// `hueSaturation` entry there is accepted and silently ignored.
+const HUE_SAT_KEYS = ["hue", "saturation", "lightness"];
+const CUSTOM_PRESET = { _enum: "presetKindType", _value: "presetKindCustom" };
+
+function shadowOrMidtones(obj) {
+  return !!obj && (obj.shadowLevels || obj.midtoneLevels || obj.highlightLevels);
+}
+
+function isHueSatChannel(obj) {
+  return (
+    !!obj &&
+    typeof obj === "object" &&
+    (obj._obj === "hueSaturation" ||
+      obj._obj === "hueSatAdjustmentV2" ||
+      HUE_SAT_KEYS.some((k) => k in obj))
+  );
+}
+
+// Channel entries of an adjustment descriptor, whether `adjustment` is a list,
+// a single object, or the descriptor already is one channel.
+function adjustmentChannels(desc) {
+  if (!desc || typeof desc !== "object") return null;
+  const adj = desc.adjustment;
+  if (Array.isArray(adj)) return adj;
+  if (adj && typeof adj === "object") return [adj];
+  return desc._obj ? [desc] : null;
+}
+
+function channelDescriptor(desc) {
+  const list = adjustmentChannels(desc);
+  return list && list.length ? list[0] : desc;
+}
+
+function hueSatValues(obj) {
+  const values = {};
+  for (const k of HUE_SAT_KEYS) values[k] = Number(obj && obj[k]) || 0;
+  return values;
+}
+
+function hueSatMaster(desc) {
+  if (!desc || typeof desc !== "object") return null;
+  const list = adjustmentChannels(desc);
+  const first = list && list.length ? list[0] : null;
+  const pick = first && (isHueSatChannel(first) ? first : null);
+  if (pick) {
+    if (pick.adjustment === undefined) return pick;
+    const inner = channelDescriptor(pick);
+    return inner && isHueSatChannel(inner) ? inner : pick;
+  }
+  if (isHueSatChannel(desc)) return desc;
+  return desc.master && isHueSatChannel(desc.master) ? desc.master : null;
+}
+
+async function nudgeHueSat(desc, item) {
+  const master = hueSatMaster(desc);
+  if (!master) {
+    sendError(`adjust: not hue/saturation: ${JSON.stringify(desc).slice(0, 300)}`);
+    return;
+  }
+  const key = item.info.key;
+  const values = hueSatValues(master);
+  const before = values[key];
+  const value = clamp(before + item.delta, item.info.min, item.info.max);
+  if (value === before) {
+    updateStatus(`${key} ${value} (limit)`);
+    return;
+  }
+  values[key] = value;
+
+  // The master entry goes back as hueSatAdjustmentV2; any per-range entries
+  // read from the layer are kept so they are not reset.
+  const channel = Object.assign({ _obj: "hueSatAdjustmentV2" }, values);
+  if (master.colorize !== undefined) channel.colorize = master.colorize;
+  const siblings = (adjustmentChannels(desc) || []).slice(1);
+  const build = (extra) =>
+    Object.assign(
+      { _obj: "hueSaturation", adjustment: [channel].concat(siblings) },
+      extra,
+    );
+  const attempts = [
+    () => build({ presetKind: CUSTOM_PRESET, colorize: !!master.colorize }),
+    () => build({}),
+  ];
+  let got = before;
+  for (const attempt of attempts) {
+    try {
+      await setAdjustment(attempt());
+    } catch (e) {
+      sendError("adjust: " + (e && e.message ? e.message : e));
+      continue;
+    }
+    got = await readHueSat(key);
+    if (got === value) {
+      updateStatus(`${key} ${value}`);
+      return;
+    }
+  }
+  sendError(`adjust: ${key} stayed at ${got} (wanted ${value})`);
+}
+
+async function readHueSat(key) {
+  const master = hueSatMaster(await getAdjustmentDescriptor());
+  return master ? hueSatValues(master)[key] : null;
+}
+
+// Exposure adjustment layer: { _obj:"exposure", exposure, offset,
+// gammaCorrection } — all doubles, and a fresh layer omits the ones at their
+// default (0 EV, 0 offset, 1.0 gamma).
+function exposureValues(ch) {
+  return {
+    exposure: Number(ch && ch.exposure) || 0,
+    offset: Number(ch && ch.offset) || 0,
+    gammaCorrection: ch && ch.gammaCorrection !== undefined ? Number(ch.gammaCorrection) : 1,
+  };
+}
+
+function near(a, b) {
+  return a !== null && Math.abs(a - b) < 0.0005;
+}
+
+async function nudgeExposure(desc, item) {
+  const ch = channelDescriptor(desc);
+  if (!ch || ch._obj !== "exposure") {
+    sendError(`adjust: not exposure: ${JSON.stringify(ch).slice(0, 300)}`);
+    return;
+  }
+  const key = item.info.key;
+  const values = exposureValues(ch);
+  const before = values[key];
+  const value = stepped(item.info, before, item.delta);
+  if (value === before) {
+    updateStatus(`${key} ${value} (limit)`);
+    return;
+  }
+  values[key] = value;
+
+  const build = (extra) => Object.assign({ _obj: "exposure" }, values, extra);
+  const attempts = [() => build({ presetKind: CUSTOM_PRESET }), () => build({})];
+  let got = before;
+  for (const attempt of attempts) {
+    try {
+      await setAdjustment(attempt());
+    } catch (e) {
+      sendError("adjust: " + (e && e.message ? e.message : e));
+      continue;
+    }
+    got = await readExposure(key);
+    if (near(got, value)) {
+      updateStatus(`${key} ${value}`);
+      return;
+    }
+  }
+  sendError(`adjust: ${key} stayed at ${got} (wanted ${value})`);
+}
+
+async function readExposure(key) {
+  const ch = channelDescriptor(await getAdjustmentDescriptor());
+  return ch && ch._obj === "exposure" ? exposureValues(ch)[key] : null;
+}
+
+async function nudgeColorBalance(desc, item) {
+  const range = item.range;
+  const balance = channelDescriptor(desc);
+  if (!balance || balance._obj !== "colorBalance" || !Array.isArray(balance[range])) {
+    sendError(
+      `adjust: not color balance: ${JSON.stringify(balance).slice(0, 300)}`,
+    );
+    return;
+  }
+  const levels = balance[range].slice();
+  const before = levels[item.info.index] || 0;
+  const value = clamp(before + item.delta, -100, 100);
+  if (value === before) {
+    updateStatus(`${item.channel} ${value} (limit)`);
+    return;
+  }
+  levels[item.info.index] = value;
+
+  const to = { _obj: "colorBalance" };
+  for (const k of ["shadowLevels", "midtoneLevels", "highlightLevels"]) {
+    const v = k === range ? levels : balance[k];
+    if (Array.isArray(v)) to[k] = v;
+  }
+  if (balance.preserveLuminosity !== undefined) {
+    to.preserveLuminosity = balance.preserveLuminosity;
+  }
+  await setAdjustment(to);
+
+  const after = channelDescriptor(await getAdjustmentDescriptor());
+  const got = after && Array.isArray(after[range]) ? after[range][item.info.index] : null;
+  if (got !== value) {
+    sendError(`adjust: ${item.channel} stayed at ${got} (wanted ${value})`);
+    return;
+  }
+  updateStatus(`${item.channel} ${value}`);
+}
+
+async function setAdjustment(to) {
+  await action.batchPlay(
+    [
+      {
+        _obj: "set",
+        _target: [
+          { _ref: "adjustmentLayer", _enum: "ordinal", _value: "targetEnum" },
+        ],
+        to,
+      },
+    ],
+    { synchronousExecution: true },
+  );
+}
+
+async function handleBatchPlay(msg) {
+  const commands = Array.isArray(msg.commands) ? msg.commands : [msg.commands];
+  if (!commands.length) return;
+  try {
+    await core.executeAsModal(
+      async () => {
+        await action.batchPlay(commands, { synchronousExecution: true });
+      },
+      { commandName: "Remap BatchPlay" },
+    );
+  } catch (e) {
+    sendError(String(e && e.message ? e.message : e));
+  }
 }
 
 function sendError(message) {

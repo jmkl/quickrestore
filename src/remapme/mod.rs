@@ -10,7 +10,7 @@ mod send;
 mod state;
 mod ps;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::c_void,
     path::{Path, PathBuf},
     sync::{
@@ -21,7 +21,7 @@ use std::{
     thread,
 };
 
-use config::{Action, BASE, Binding, LAYER_NAMES};
+use config::{Action, BASE, Binding, layer_name};
 use state::*;
 use windows::{
     Win32::{
@@ -53,16 +53,23 @@ use crate::model::Cmd;
 
 // ---------------------------------------------------------- hook / dispatch
 
-fn dispatch(b: Arc<Binding>, exe: &Option<String>, layer: usize, vk: u32) {
+fn dispatch(b: Arc<Binding>, exe: &Option<String>, layer: u8, vk: u32) {
     if let Some(tx) = TX.get() {
         let ctx = format!(
             "{} [{}]",
             exe.as_deref().unwrap_or("default"),
-            LAYER_NAMES[layer]
+            layer_name(layer)
         );
         let _ = tx.send(Job { binding: b, ctx });
     }
     post_overlay(vk);
+}
+
+/// Switches layer `n` on for as long as `vk` is held (QMK's MO).
+fn hold_layer(rt: &mut state::Runtime, vk: u32, n: u8) {
+    rt.held.insert(vk);
+    rt.mo.insert(vk, n);
+    rt.layers |= layer_bit(n);
 }
 
 /// Returns true if the key event must be swallowed.
@@ -77,22 +84,15 @@ fn handle(vk: u32, down: bool) -> bool {
         return false;
     }
     let cfg = rt.cfg.clone();
-    let is1 = vk == cfg.mod1;
-    let is2 = vk == cfg.mod2;
 
     // ---- key up
     if !down {
         if !rt.held.remove(&vk) {
             return false; // we never swallowed the down, let the up through
         }
-        if is1 {
-            rt.m1 = false;
-        }
-        if is2 {
-            rt.m2 = false;
-        }
-        // mod keys never send anything on their own, however long they were held
-        if is1 || is2 {
+        // MO keys never send anything; releasing them closes their layer again
+        if let Some(n) = rt.mo.remove(&vk) {
+            rt.layers &= !layer_bit(n);
             post_overlay(0);
         }
         return true;
@@ -101,30 +101,35 @@ fn handle(vk: u32, down: bool) -> bool {
     // ---- key down
     let repeat = rt.held.contains(&vk);
 
-    if is1 || is2 {
+    // MO key from [settings] (mod1 = "F24", m5 = "F20", ...): always global
+    if let Some(n) = cfg.mo_keys.get(&vk).copied() {
         if !repeat {
-            rt.held.insert(vk);
-            if is1 {
-                rt.m1 = true;
-            } else {
-                rt.m2 = true;
-            }
+            hold_layer(rt, vk, n);
             post_overlay(0);
         }
         return true;
     }
 
-    let layer = (rt.m1 as usize) | ((rt.m2 as usize) << 1);
+    let layers = effective(rt);
     let exe = foreground_exe();
-    let Some(b) = cfg.lookup(exe.as_deref(), layer, vk) else {
+    let Some(b) = cfg.lookup(exe.as_deref(), layers, vk) else {
         return false; // not bound here: pass the key through untouched
     };
+
+    // MO key bound in this layer (M3 = "call:mo5"): hold layer 5, send nothing
+    if let Action::Mo(n) = &b.action {
+        if !repeat {
+            hold_layer(rt, vk, *n);
+            post_overlay(0);
+        }
+        return true;
+    }
 
     rt.held.insert(vk);
     if repeat && !b.repeat {
         return true;
     }
-    dispatch(b, &exe, layer, vk);
+    dispatch(b, &exe, active_layer(layers), vk);
     true
 }
 
@@ -180,6 +185,41 @@ unsafe extern "system" fn win_event_proc(
     post_overlay(0); // foreground window changed
 }
 
+/// Latches a layer without a key being held: base -> M1 -> M2 -> base. A held
+/// MO key still takes precedence; the latch survives, so the layer falls back
+/// to it when the key is released.
+fn cycle_layer() {
+    let Ok(mut guard) = RT.lock() else {
+        return;
+    };
+    let Some(rt) = guard.as_mut() else {
+        return;
+    };
+    rt.latch = match active_layer(rt.latch) {
+        0 => layer_bit(1),
+        1 => layer_bit(2),
+        _ => 0,
+    };
+    drop(guard); // post_overlay pumps window messages -> must not hold the lock
+    post_overlay(0);
+}
+
+/// Forces the latched layer (0..=15), dropping any MO layer still held —
+/// useful after a missed key-up left one stuck. Key-up of the stuck key still
+/// clears its entry, so it does not leak into the next press.
+fn set_layer(n: u8) {
+    let Ok(mut guard) = RT.lock() else {
+        return;
+    };
+    let Some(rt) = guard.as_mut() else {
+        return;
+    };
+    rt.latch = if n == 0 { 0 } else { layer_bit(n) };
+    rt.layers = 0;
+    drop(guard);
+    post_overlay(0);
+}
+
 // ------------------------------------------------------------------- worker
 
 fn worker(rx: mpsc::Receiver<Job>) {
@@ -191,6 +231,9 @@ fn worker(rx: mpsc::Receiver<Job>) {
             Action::Send(steps) => send::send_steps(steps),
             Action::Sound(p) => send::play_sound(p),
             Action::BatchPlay(cmd) => ps::batchplay(cmd),
+            Action::Mo(_) => {} // handled in the hook while the key is held
+            Action::CycleLayer => cycle_layer(),
+            Action::SetLayer(n) => set_layer(*n),
             Action::Run(c) => send::run(c),
             Action::Reload => post_command(menu::ID_RELOAD),
             Action::TogglePause => post_command(menu::ID_PAUSE),
@@ -233,6 +276,7 @@ pub fn spawn(cmd_tx:mpsc::SyncSender<Cmd>) {
         }
     };
     let _ = CFG_PATH.set(path);
+    ps::init(cmd_tx);
 
     let (tx, rx) = mpsc::channel();
     let _ = TX.set(tx);
@@ -240,8 +284,9 @@ pub fn spawn(cmd_tx:mpsc::SyncSender<Cmd>) {
 
     *RT.lock().unwrap() = Some(Runtime {
         cfg: Arc::new(cfg),
-        m1: false,
-        m2: false,
+        layers: 0,
+        mo: HashMap::new(),
+        latch: 0,
         held: HashSet::new(),
         paused: false,
     });
@@ -250,11 +295,6 @@ pub fn spawn(cmd_tx:mpsc::SyncSender<Cmd>) {
         msgbox(&e.to_string());
     }
 }
-
-fn batchplay(cmd:&str){
-
-}
-
 
 unsafe fn run() -> Result<()> {
     let _ = SetProcessDPIAware(); // crisp overlay text instead of bitmap-stretched

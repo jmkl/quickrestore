@@ -95,8 +95,9 @@ pub fn reload() {
                 if let Some(rt) = g.as_mut() {
                     rt.cfg = Arc::new(c);
                     rt.held.clear();
-                    rt.m1 = false;
-                    rt.m2 = false;
+                    rt.mo.clear();
+                    rt.layers = 0;
+                    rt.latch = 0;
                 }
             }
             tray_tip("Config reloaded");
@@ -112,8 +113,9 @@ pub fn toggle_pause() {
         let Some(rt) = g.as_mut() else { return };
         rt.paused = !rt.paused;
         rt.held.clear();
-        rt.m1 = false;
-        rt.m2 = false;
+        rt.mo.clear();
+        rt.layers = 0;
+        rt.latch = 0;
         rt.paused
     };
     tray_tip(if paused {

@@ -6,10 +6,17 @@ use std::{
     sync::Arc,
 };
 
+use crate::remapme::ps;
 use crate::remapme::send::{self, Step};
 
 pub const BASE: usize = 0;
-pub const LAYER_NAMES: [&str; 4] = ["base", "mod1", "mod2", "mod1+2"];
+/// Layers are numbered 0..=15: 0 is base, 1..=15 are `M1`..`M15`.
+pub const LAYER_COUNT: usize = 16;
+pub const MAX_LAYER: u8 = LAYER_COUNT as u8 - 1;
+
+pub fn layer_name(n: u8) -> String {
+    if n == 0 { "base".to_string() } else { format!("M{n}") }
+}
 
 pub enum Action {
     None,
@@ -17,6 +24,12 @@ pub enum Action {
     Sound(PathBuf),
     Run(String),
     BatchPlay(String),
+    /// MO(n): layer n is active while the key is held (QMK's momentary layer)
+    Mo(u8),
+    /// latch the active layer: base -> M1 -> M2 -> base
+    CycleLayer,
+    /// force a latched layer, 0..=15 (0 drops back to base)
+    SetLayer(u8),
     Reload,
     TogglePause,
 }
@@ -27,10 +40,17 @@ pub struct Binding {
     pub repeat: bool,
 }
 
-/// index = (mod1 held) | (mod2 held) << 1  -> base, mod1, mod2, mod12
-#[derive(Default)]
+/// index = layer number (0 base, 1..=15 `M1`..`M15`)
 pub struct Profile {
-    pub layers: [HashMap<u32, Arc<Binding>>; 4],
+    pub layers: Vec<HashMap<u32, Arc<Binding>>>,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Profile {
+            layers: (0..LAYER_COUNT).map(|_| HashMap::new()).collect(),
+        }
+    }
 }
 
 /// Where the overlay is placed. Named positions are relative to the monitor work area;
@@ -90,34 +110,39 @@ pub struct Config {
     pub overlay_width: i32,
     pub overlay_height: i32,
     pub overlay_pos: OverlayPos,
-    pub mod1: u32,
-    pub mod2: u32,
+    /// keys that switch a layer on while held, from `[settings]` (`mod1`, `m5`, ...)
+    pub mo_keys: HashMap<u32, u8>,
     pub inherit_default: bool,
-    /// unset key in a mod layer falls through to the layer below (mod12 -> mod1 -> mod2 -> base)
+    /// a key missing from the active layer falls through to the layers below it,
+    /// then to base (off = only the top-most active layer is consulted)
     pub inherit_layers: bool,
     /// keys are lower-cased exe names, plus "default"
     pub profiles: HashMap<String, Profile>,
 }
 
 impl Config {
-    /// Resolution order: for each layer in the chain, app profile first, then [default].
-    /// e.g. vivaldi.exe + mod1:  vivaldi.mod1 -> default.mod1 -> vivaldi.base -> default.base
-    pub fn lookup(&self, exe: Option<&str>, layer: usize, vk: u32) -> Option<Arc<Binding>> {
-        let app = exe.and_then(|e| self.profiles.get(e));
-        let def = self.profiles.get("default");
-
-        let mut chain = vec![layer];
-        if self.inherit_layers {
-            if layer == 3 {
-                chain.push(1);
-                chain.push(2);
-            }
-            if layer != BASE {
+    /// Active layers, highest first. QMK works the same way: hold two MO keys
+    /// and the higher-numbered layer answers first, then the lower one.
+    pub fn chain(&self, layers: u16) -> Vec<usize> {
+        let mut chain: Vec<usize> = (0..LAYER_COUNT)
+            .rev()
+            .filter(|l| layers & (1 << l) != 0)
+            .collect();
+        if self.inherit_layers || chain.is_empty() {
+            if chain.last() != Some(&BASE) {
                 chain.push(BASE);
             }
         }
+        chain
+    }
 
-        for l in chain {
+    /// Resolution order: for each layer in the chain, app profile first, then [default].
+    /// e.g. vivaldi.exe holding M1:  vivaldi.M1 -> default.M1 -> vivaldi.base -> default.base
+    pub fn lookup(&self, exe: Option<&str>, layers: u16, vk: u32) -> Option<Arc<Binding>> {
+        let app = exe.and_then(|e| self.profiles.get(e));
+        let def = self.profiles.get("default");
+
+        for l in self.chain(layers) {
             if let Some(b) = app.and_then(|p| p.layers[l].get(&vk)) {
                 return Some(b.clone());
             }
@@ -131,9 +156,12 @@ impl Config {
     }
 }
 
+/// Reads `path` and everything it pulls in with `include = ["..."]`, then
+/// converts the merged document. Included files are merged table by table, so
+/// an `["app.exe".M1]` in an included file and an `["app.exe"]` in this one end
+/// up in the same profile; the file doing the including wins on clashes.
 pub fn load(path: &Path) -> Result<Config, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let doc: toml::Table = text.parse().map_err(|e| format!("{e}"))?;
+    let doc = read_document(path, &mut Vec::new())?;
     let dir = path.parent().unwrap_or(Path::new("."));
 
     let mut errs: Vec<String> = Vec::new();
@@ -146,8 +174,7 @@ pub fn load(path: &Path) -> Result<Config, String> {
         overlay_width: 664,
         overlay_height: 274,
         overlay_pos: OverlayPos::BottomRight,
-        mod1: 0,
-        mod2: 0,
+        mo_keys: HashMap::new(),
         inherit_default: true,
         inherit_layers: true,
         profiles: HashMap::new(),
@@ -161,19 +188,23 @@ pub fn load(path: &Path) -> Result<Config, String> {
 
         if name == "settings" {
             for (k, v) in table {
-                match (k.as_str(), v) {
-                    ("mod1", toml::Value::String(s)) | ("mod2", toml::Value::String(s)) => {
-                        match send::key_vk(s) {
-                            Some((vk, _)) => {
-                                if k == "mod1" {
-                                    cfg.mod1 = vk as u32
-                                } else {
-                                    cfg.mod2 = vk as u32
-                                }
+                // mod1 = "F24", m5 = "F20", ... -> that key is MO(n) while held
+                if let Some(n) = table_layer(k) {
+                    match v.as_str() {
+                        Some(s) => match send::key_vk(s) {
+                            Some((vk, _)) if n > 0 => {
+                                cfg.mo_keys.insert(vk as u32, n);
                             }
+                            Some(_) => errs.push(format!(
+                                "[settings] {k}: 0 is the base layer, use 1..={MAX_LAYER}"
+                            )),
                             None => errs.push(format!("[settings] {k}: unknown key `{s}`")),
-                        }
+                        },
+                        None => errs.push(format!("[settings] {k}: expected a key name")),
                     }
+                    continue;
+                }
+                match (k.as_str(), v) {
                     ("overlay", toml::Value::String(s)) => {
                         cfg.overlay = match s.to_ascii_lowercase().as_str() {
                             "off" => OverlayMode::Off,
@@ -214,6 +245,11 @@ pub fn load(path: &Path) -> Result<Config, String> {
                         )),
                     },
                     ("mod_tap", _) => {} // removed feature; ignored so old configs still load
+                    ("include", _) => errs.push(
+                        "[settings] include: put `include = [\"file.toml\"]` at the top level, \
+                         outside any table"
+                            .into(),
+                    ),
                     ("inherit_default", toml::Value::Boolean(b)) => cfg.inherit_default = *b,
                     ("inherit_layers", toml::Value::Boolean(b)) => cfg.inherit_layers = *b,
                     _ => errs.push(format!("[settings] unknown or invalid option `{k}`")),
@@ -224,12 +260,7 @@ pub fn load(path: &Path) -> Result<Config, String> {
 
         let mut prof = Profile::default();
         for (k, v) in table {
-            let layer = match k.to_ascii_lowercase().as_str() {
-                "mod1" => Some(1),
-                "mod2" => Some(2),
-                "mod12" => Some(3),
-                _ => None,
-            };
+            let layer = table_layer(k);
             match layer {
                 Some(l) => {
                     let Some(lt) = v.as_table() else {
@@ -237,7 +268,7 @@ pub fn load(path: &Path) -> Result<Config, String> {
                         continue;
                     };
                     for (k2, v2) in lt {
-                        add(&mut prof, l, &format!("{name}.{k}"), k2, v2, dir, &mut errs);
+                        add(&mut prof, l as usize, &format!("{name}.{k}"), k2, v2, dir, &mut errs);
                     }
                 }
                 None => add(&mut prof, BASE, name, k, v, dir, &mut errs),
@@ -250,6 +281,71 @@ pub fn load(path: &Path) -> Result<Config, String> {
         Ok(cfg)
     } else {
         Err(errs.join("\n"))
+    }
+}
+
+/// `include = ["apps/photoshop.toml"]` pulls other files in, relative to the
+/// file that lists them. Nested includes work; a loop is an error.
+fn read_document(path: &Path, stack: &mut Vec<PathBuf>) -> Result<toml::Table, String> {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if stack.contains(&key) {
+        return Err(format!("{}: included twice (include loop)", path.display()));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut doc: toml::Table = text
+        .parse()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+
+    let mut includes: Vec<PathBuf> = Vec::new();
+    match doc.remove("include") {
+        None => {}
+        Some(toml::Value::Array(items)) => {
+            for item in items {
+                match item {
+                    toml::Value::String(s) => {
+                        let p = Path::new(&s);
+                        includes.push(if p.is_absolute() { p.to_path_buf() } else { dir.join(p) });
+                    }
+                    other => {
+                        return Err(format!(
+                            "{}: include entries must be strings, found {other}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "{}: `include` must be an array of file names, found {other}",
+                path.display()
+            ));
+        }
+    }
+
+    stack.push(key);
+    let mut merged = toml::Table::new();
+    for inc in includes {
+        let inc_doc = read_document(&inc, stack)?;
+        merge(&mut merged, inc_doc);
+    }
+    stack.pop();
+
+    merge(&mut merged, doc); // this file overrides what it included
+    Ok(merged)
+}
+
+/// Table values merge key by key (both sides are the same profile); anything
+/// else is replaced by the overriding file.
+fn merge(base: &mut toml::Table, over: toml::Table) {
+    for (k, v) in over {
+        match (base.get_mut(&k), v) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge(b, o),
+            (_, v) => {
+                base.insert(k, v);
+            }
+        }
     }
 }
 
@@ -323,16 +419,208 @@ fn parse_action(s: &str, dir: &Path) -> Result<Action, String> {
     if let Some(r) = strip_ci(t, "run:") {
         return Ok(Action::Run(r.trim().to_string()));
     }
+    if let Some(r) = strip_ci(t, "batchplay:") {
+        ps::validate(r)?;
+        return Ok(Action::BatchPlay(r.trim().to_string()));
+    }
     if let Some(r) = strip_ci(t, "call:") {
         return match r.trim().to_ascii_lowercase().as_str() {
             "cycleapp+" => Ok(Action::Send(send::parse("!{Tab}")?)),
             "cycleapp-" => Ok(Action::Send(send::parse("!+{Tab}")?)),
+            "layer" | "cyclelayer" => Ok(Action::CycleLayer),
             "reload" => Ok(Action::Reload),
             "pause" => Ok(Action::TogglePause),
-            other => Err(format!("unknown call:{other}")),
+            // call:mo3 / call:m3 = MO(3) while held, call:layer3 = force layer 3
+            other => {
+                if let Some(n) = mo_number(other) {
+                    Ok(Action::Mo(n))
+                } else {
+                    match layer_index(other) {
+                        Some(n) => Ok(Action::SetLayer(n)),
+                        None => Err(format!("unknown call:{other}")),
+                    }
+                }
+            }
         };
     }
+    // `MO(1)` / `M(1)` written straight into a binding, like QMK.
+    if let Some(n) = mo_action(t) {
+        return Ok(Action::Mo(n));
+    }
     Ok(Action::Send(send::parse(t)?))
+}
+
+/// QMK's momentary layer in a binding: `MO(1)`, `MO1`, `M(3)`, `m (2)`.
+/// A bare `M1` is left alone (still types `m1`), so use `call:mo1` or `MO1`.
+fn mo_action(t: &str) -> Option<u8> {
+    let lower: String = t.trim().to_ascii_lowercase();
+    if let Some(n) = number_after(&lower, "mo") {
+        return (n > 0).then_some(n);
+    }
+    let rest = lower.strip_prefix('m')?;
+    if !rest.trim_start().starts_with('(') {
+        return None;
+    }
+    number_after(&lower, "m").filter(|n| *n > 0)
+}
+
+/// `layer0`, `layer(1)`, `layer=2` -> Some(index) for `call:layer<n>`
+fn layer_index(call: &str) -> Option<u8> {
+    number_after(call, "layer")
+}
+
+/// `mo3`, `mo(3)`, `m5` -> Some(index) for `call:mo<n>`
+fn mo_number(call: &str) -> Option<u8> {
+    number_after(call, "mo").or_else(|| number_after(call, "m"))
+}
+
+fn number_after(s: &str, prefix: &str) -> Option<u8> {
+    let rest = s.strip_prefix(prefix)?;
+    let n: u8 = rest
+        .trim()
+        .trim_start_matches(['(', '[', '='])
+        .trim_end_matches([')', ']'])
+        .parse()
+        .ok()?;
+    (n <= MAX_LAYER).then_some(n)
+}
+
+/// Layer table name: `M1`, `m1`, `mod12` -> Some(index). Used both for the
+/// `["app".M5]` table headers and for `[settings] mod1 = "F24"`.
+fn table_layer(name: &str) -> Option<u8> {
+    let lower = name.trim().to_ascii_lowercase();
+    number_after(&lower, "mod").or_else(|| number_after(&lower, "m"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{layer_index, mo_action, mo_number, table_layer};
+
+    /// The bundled config is copied out on first run, so it must parse.
+    #[test]
+    fn shipped_config_loads() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml");
+        if let Err(e) = super::load(&path) {
+            panic!("{}: {e}", path.display());
+        }
+    }
+
+    #[test]
+    fn layer_calls_force_an_index() {
+        assert_eq!(layer_index("layer0"), Some(0));
+        assert_eq!(layer_index("layer(1)"), Some(1));
+        assert_eq!(layer_index("layer=2"), Some(2));
+        assert_eq!(layer_index("layer12"), Some(12));
+        assert_eq!(layer_index("layer16"), None);
+        assert_eq!(layer_index("layers"), None);
+        assert_eq!(layer_index("layer"), None);
+    }
+
+    #[test]
+    fn mo_calls_hold_a_layer() {
+        assert_eq!(mo_number("mo0"), Some(0));
+        assert_eq!(mo_number("mo3"), Some(3));
+        assert_eq!(mo_number("mo(5)"), Some(5));
+        assert_eq!(mo_number("m5"), Some(5));
+        assert_eq!(mo_number("mo16"), None);
+        assert_eq!(mo_number("mod1"), None);
+    }
+
+    #[test]
+    fn mo_syntax_in_a_binding() {
+        assert_eq!(mo_action("MO(1)"), Some(1));
+        assert_eq!(mo_action("mo(3)"), Some(3));
+        assert_eq!(mo_action("MO2"), Some(2));
+        assert_eq!(mo_action("M(3)"), Some(3));
+        assert_eq!(mo_action("m (15)"), Some(15));
+        assert_eq!(mo_action("MO(0)"), None);
+        assert_eq!(mo_action("MO(16)"), None);
+        assert_eq!(mo_action("m5"), None); // still a send string, not MO(5)
+        assert_eq!(mo_action("Move"), None);
+    }
+
+    /// F13 opens M1, and inside M1 F14 opens M2 on top of it — QMK stacking:
+    /// the highest layer answers first, lower ones fill in the gaps.
+    #[test]
+    fn nested_layers_resolve_highest_first() {
+        use crate::remapme::config::Action;
+        use crate::remapme::state::layer_bit;
+
+        let text = "[default]\nF13 = \"M1|MO(1)\"\nF15 = \"B|b\"\n\
+                    [default.M1]\nF14 = \"M2|MO(2)\"\nF15 = \"A|a\"\n";
+        let path = std::env::temp_dir().join("remapme-nested-layers.toml");
+        std::fs::write(&path, text).unwrap();
+        let cfg = super::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let (f13, f14, f15) = (0x7Cu32, 0x7Du32, 0x7Eu32);
+        let m1 = layer_bit(1);
+        let m12 = m1 | layer_bit(2);
+        let label = |layers: u16, vk: u32| {
+            cfg.lookup(None, layers, vk).map(|b| match &b.action {
+                Action::Mo(n) => format!("mo{n}"),
+                _ => b.label.clone(),
+            })
+        };
+
+        assert_eq!(cfg.chain(m12), vec![2, 1, 0]);
+        assert_eq!(label(0, f13).as_deref(), Some("mo1"));
+        assert_eq!(label(0, f14), None);
+        assert_eq!(label(m1, f14).as_deref(), Some("mo2"));
+        // M2 does not bind F15, so the held M1 still answers
+        assert_eq!(label(m12, f15).as_deref(), Some("A"));
+        assert_eq!(label(m1, f15).as_deref(), Some("A"));
+        assert_eq!(label(0, f15).as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn included_files_merge_into_profiles() {
+        use crate::remapme::state::layer_bit;
+
+        let dir = std::env::temp_dir().join("remapme-include-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("apps")).unwrap();
+        std::fs::write(
+            dir.join("apps/photoshop.toml"),
+            "[\"photoshop.exe\"]\nF13 = \"A|a\"\n[\"photoshop.exe\".M1]\nF14 = \"B|b\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.toml"),
+            "include = [\"apps/photoshop.toml\"]\n[\"photoshop.exe\"]\nF13 = \"C|c\"\nF15 = \"E|e\"\n",
+        )
+        .unwrap();
+
+        let cfg = super::load(&dir.join("main.toml")).unwrap();
+        let label = |layers: u16, vk: u32| {
+            cfg.lookup(Some("photoshop.exe"), layers, vk)
+                .map(|b| b.label.clone())
+        };
+        // the including file wins, the included M1 table is still there
+        assert_eq!(label(0, 0x7C).as_deref(), Some("C"));
+        assert_eq!(label(0, 0x7E).as_deref(), Some("E"));
+        assert_eq!(label(layer_bit(1), 0x7D).as_deref(), Some("B"));
+
+        // include loop is reported, not followed
+        std::fs::write(dir.join("a.toml"), "include = [\"b.toml\"]\n").unwrap();
+        std::fs::write(dir.join("b.toml"), "include = [\"a.toml\"]\n").unwrap();
+        match super::load(&dir.join("a.toml")) {
+            Ok(_) => panic!("an include loop must be an error"),
+            Err(err) => assert!(err.contains("include loop"), "{err}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tables_name_their_layer() {
+        assert_eq!(table_layer("M1"), Some(1));
+        assert_eq!(table_layer("m5"), Some(5));
+        assert_eq!(table_layer("mod2"), Some(2));
+        assert_eq!(table_layer("mod12"), Some(12));
+        assert_eq!(table_layer("mod_tap"), None);
+        assert_eq!(table_layer("photoshop.exe"), None);
+    }
 }
 
 fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
