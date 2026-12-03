@@ -1,12 +1,14 @@
-use std::sync::mpsc;
 use std::{
-    sync::mpsc::TrySendError,
+    fs,
+    sync::mpsc::{self, TrySendError},
     thread,
     time::{Duration, Instant},
 };
 
-use crate::model::{Cmd, ProgressStatus};
 use serde_json::{Value, json};
+
+use crate::model::Cmd;
+
 enum UserAction {
     Batchplay(String),
     Script(String),
@@ -27,70 +29,45 @@ impl remapme::UserActions for UserAction {
     }
 }
 
-fn init_script_folder() -> Option<String> {
-    let path = remapme::config_dir().map(|p| p.join("scripts"))?;
-    let _ = std::fs::create_dir_all(&path).ok();
-    Some(path.to_string_lossy().to_string())
+/// %USERPROFILE%\.config\remapme\scripts, where user scripts live.
+fn init_script_folder() -> Option<std::path::PathBuf> {
+    let dir = remapme::config_dir()?.join("scripts");
+    let _ = fs::create_dir_all(&dir);
+    Some(dir)
 }
 
 pub fn spawn(cmd_tx: mpsc::SyncSender<Cmd>, ps_rx: mpsc::Receiver<bool>) {
     let cmd_tx = cmd_tx.clone();
-    let cmd2_tx = cmd_tx.clone();
+    let script_tx = cmd_tx.clone();
 
-    std::thread::spawn(move || {
-        while let Ok(ok) = ps_rx.recv() {
-            eprintln!("connected : {}", ok);
-            if ok {
-                let config_path = init_script_folder();
-                if let Some(p) = &config_path.clone() {
-                    let f = std::path::Path::new(p).join("lib.js");
-                    if let Ok(script) = std::fs::read_to_string(f) {
-                        let script = json!({ "type": "scriptlib", "script": script});
-                        send(script, &cmd2_tx);
-                    }
-                }
-                break;
+    // Wait for the plugin's per-connection "connected" report, then hand the
+    // shared script library to the interpreter. Re-runs on every connect so a
+    // fresh script starts clean.
+    std::thread::spawn(move || loop {
+        let Ok(true) = ps_rx.recv() else {
+            break;
+        };
+        if let Some(dir) = init_script_folder() {
+            let file = dir.join("lib.js");
+            if let Ok(script) = std::fs::read_to_string(&file) {
+                let _ = send(json!({ "type": "scriptlib", "script": script }), &script_tx);
             }
         }
     });
-    std::thread::spawn(|| {
-        let config_path = init_script_folder();
+
+    std::thread::spawn(move || {
         remapme::builder()
             .on_actions(move |action| match action {
-                UserAction::Batchplay(payload) => {
-                    if let Ok(_) = validate(&payload) {
-                        batchplay(&payload, &cmd_tx);
-                    };
-                }
-                UserAction::Script(payload) => {
-                    println!("{config_path:?}");
-                    if let Some(p) = &config_path {
-                        println!("{p:?}");
-
-                        let f = std::path::Path::new(p).join(payload);
-                        println!("{f:?}");
-                        if f.exists() {
-                            if let Ok(script) = std::fs::read_to_string(f) {
-                                let script = json!({ "type": "script", "script": script});
-                                send(script, &cmd_tx);
-                            }
-                        }
-                    }
-                }
+                UserAction::Batchplay(payload) => batchplay(&payload, &cmd_tx),
+                UserAction::Script(payload) => run_script(&payload, &cmd_tx),
                 _ => {}
             })
             .spawn();
     });
 }
 
-/// Validates a `batchplay:` argument at config-load time, so a typo is reported
-/// when the config is read instead of silently doing nothing on a key press.
-pub fn validate(cmd: &str) -> Result<(), String> {
-    build(cmd).map(|_| ())
-}
-
 /// Executes a `batchplay:` action (the text after the prefix).
-pub fn batchplay(cmd: &str, tx: &mpsc::SyncSender<Cmd>) {
+fn batchplay(cmd: &str, tx: &mpsc::SyncSender<Cmd>) {
     let message = match build(cmd) {
         Ok(v) => v,
         Err(e) => {
@@ -99,6 +76,18 @@ pub fn batchplay(cmd: &str, tx: &mpsc::SyncSender<Cmd>) {
         }
     };
     send(message, tx);
+}
+
+/// Runs the user script registered as `script:<name>`; the file lives in
+/// `%USERPROFILE%\.config\remapme\scripts/<name>`.
+fn run_script(name: &str, tx: &mpsc::SyncSender<Cmd>) {
+    let Some(dir) = init_script_folder() else {
+        return;
+    };
+    let file = dir.join(name);
+    if let Ok(script) = fs::read_to_string(&file) {
+        let _ = send(json!({ "type": "script", "script": script }), tx);
+    }
 }
 
 /// The queue is only drained while Photoshop is connected, so never block the

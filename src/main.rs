@@ -4,7 +4,6 @@ mod config;
 mod consts;
 mod gpt;
 mod model;
-// mod remapme;
 mod remapme_helper;
 mod platform;
 mod server;
@@ -762,13 +761,13 @@ impl QuickRestoreApp {
     /// The server pushes one-way status updates; keep the newest one.
     fn poll_status(&mut self, ctx: &egui::Context) {
         if let Some(latest) = self.status_rx.try_iter().last() {
-          if latest.status == "photoshop:connected"{
-            if let Err(err) = self.remapme_tx.send(true){
-              self.status = ps!(Status::Error,format!("Error sending remapme :{err}"));
+            if latest.status == "photoshop:connected" {
+                // The plugin opens one WebSocket per connection and reports it
+                // here; the remapper waits on this channel and reloads its
+                // script library on every connect.
+                let _ = self.remapme_tx.send(true);
             }
-          }
-          self.status = latest;
-
+            self.status = latest;
         }
         if self.is_busy() {
             ctx.request_repaint_after(BUSY_POLL);
@@ -1191,7 +1190,7 @@ fn main() -> eframe::Result {
             // notifications use it to wake the otherwise idle event loop.
             let cmd_tx = spawn_server(model_root, status_tx, selection_tx, cc.egui_ctx.clone());
             let cmd_remap = cmd_tx.clone();
-            remapme_helper::spawn(cmd_remap,remapme_rx);
+            remapme_helper::spawn(cmd_remap, remapme_rx);
             Ok(Box::new(QuickRestoreApp {
                 webview: build_webview(cc, gpt_tx)?,
                 webview_rect: None,

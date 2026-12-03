@@ -1360,20 +1360,22 @@ async function setAdjustment(to) {
   );
 }
 async function handleScriptLib(msg) {
-  let libscript = msg.script;
-  interpreter.run(`${libscript}`);
+  interpreter.run(msg.script);
 }
 async function handleScript(msg) {
-  let script = msg.script;
+  const script = msg.script;
 
-  console.log("Executing ");
-  interpreter.run(`
+  try {
+    interpreter.run(`
     "use strict";
     async function userCode(){${script}};
     exports.returnValue = userCode();
 `);
-  const res = await interpreter.exports.returnValue;
-  console.log(res);
+    const res = await interpreter.exports.returnValue;
+    return res;
+  } catch (e) {
+    sendError(`script: ${e && e.message ? e.message : e}`);
+  }
 }
 async function handleBatchPlay(msg) {
   const commands = Array.isArray(msg.commands) ? msg.commands : [msg.commands];
