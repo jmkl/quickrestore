@@ -487,6 +487,11 @@ impl Server {
             Some("done") => {
                 set_status(status, ps!(Status::Idle, "DONE"));
             }
+
+            Some("connected")=>{
+              let msg = v.get("app").and_then(|x| x.as_str()).unwrap_or("");
+              set_status(status, ps!("photoshop:connected"));
+            }
             _ => {
                 set_status(status, ps!(format!("msg: {}", text)));
             }

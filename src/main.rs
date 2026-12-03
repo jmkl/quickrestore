@@ -4,7 +4,8 @@ mod config;
 mod consts;
 mod gpt;
 mod model;
-mod remapme;
+// mod remapme;
+mod remapme_helper;
 mod platform;
 mod server;
 mod tray;
@@ -25,7 +26,6 @@ use wry::{
 use crate::config::{BackgroundRemovalModel, Config, FaceRestoreModel, SubjectModel};
 use crate::gpt::ABORT_JS;
 use crate::model::{Cmd, ProgressStatus, Status};
-use crate::remapme::spawn;
 use crate::server::{CanvasImage, Server};
 use crate::tray::{Tray, TrayAction};
 use crate::widget::Btn;
@@ -221,6 +221,7 @@ struct QuickRestoreApp {
     cmd_tx: mpsc::SyncSender<Cmd>,
     status: ProgressStatus,
     status_rx: mpsc::Receiver<ProgressStatus>,
+    remapme_tx: mpsc::Sender<bool>,
     /// Whether Photoshop currently has a non-empty pixel selection. Pushed by
     /// the plugin's `select`/`deselect` notifications; gates "sel"/"subject".
     has_selection: bool,
@@ -761,7 +762,13 @@ impl QuickRestoreApp {
     /// The server pushes one-way status updates; keep the newest one.
     fn poll_status(&mut self, ctx: &egui::Context) {
         if let Some(latest) = self.status_rx.try_iter().last() {
-            self.status = latest;
+          if latest.status == "photoshop:connected"{
+            if let Err(err) = self.remapme_tx.send(true){
+              self.status = ps!(Status::Error,format!("Error sending remapme :{err}"));
+            }
+          }
+          self.status = latest;
+
         }
         if self.is_busy() {
             ctx.request_repaint_after(BUSY_POLL);
@@ -1150,6 +1157,7 @@ fn main() -> eframe::Result {
     let model_root = rembg_core::config::model_root(Some(&model_root));
 
     let (status_tx, status_rx) = mpsc::channel::<ProgressStatus>();
+    let (remapme_tx, remapme_rx) = mpsc::channel::<bool>();
     let _ = status_tx.send(ps!(format!("Using model root: {model_root}")));
     let (selection_tx, selection_rx) = mpsc::channel::<bool>();
 
@@ -1183,14 +1191,13 @@ fn main() -> eframe::Result {
             // notifications use it to wake the otherwise idle event loop.
             let cmd_tx = spawn_server(model_root, status_tx, selection_tx, cc.egui_ctx.clone());
             let cmd_remap = cmd_tx.clone();
-            std::thread::spawn(||{
-              remapme::spawn(cmd_remap);
-            });
+            remapme_helper::spawn(cmd_remap,remapme_rx);
             Ok(Box::new(QuickRestoreApp {
                 webview: build_webview(cc, gpt_tx)?,
                 webview_rect: None,
                 compact_mode: false,
                 cmd_tx,
+                remapme_tx,
                 status: ps!("Initiating..."),
                 status_rx,
                 has_selection: false,

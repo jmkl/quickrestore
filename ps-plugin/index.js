@@ -1,5 +1,22 @@
 const { app, core, imaging, action } = require("photoshop");
 const { entrypoints } = require("uxp");
+const Sval = require("./sval.min.js");
+
+const interpreter = new Sval({
+  ecmaVer: 9,
+  sandBox: true,
+  sourceType: "script",
+});
+interpreter.import({
+  uxp: require("uxp"),
+  os: require("os"),
+  fs: require("fs"),
+  photoshop: require("photoshop"),
+  app: require("photoshop").app,
+  core: require("photoshop").core,
+  batchPlay: require("photoshop").action.batchPlay,
+  executeAsModal: require("photoshop").core.executeAsModal,
+});
 
 let ws = null;
 let initialized = false;
@@ -53,7 +70,7 @@ function connect() {
   ws.onopen = async () => {
     updateStatus("connected");
     try {
-      ws.send(JSON.stringify({ type: "hello", app: "photoshop" }));
+      ws.send(JSON.stringify({ type: "connected", app: "photoshop" }));
     } catch (e) {}
     await listenForSelectionChanges();
     // The server may have restarted while we were disconnected, so always
@@ -94,6 +111,12 @@ function connect() {
         break;
       case "copy":
         await copyLayerToClipboard();
+        break;
+      case "script":
+        await handleScript(msg);
+        break;
+      case "scriptlib":
+        await handleScriptLib(msg);
         break;
       case "batchplay":
         await handleBatchPlay(msg);
@@ -175,12 +198,11 @@ async function listenForSelectionChanges() {
   }
 }
 
-
-async function sleep(ms){
-  return new Promise((resolve,reject)=>{
-    setTimeout(()=>{
+async function sleep(ms) {
+  return new Promise((resolve, reject) => {
+    setTimeout(() => {
       resolve(0);
-    },ms);
+    }, ms);
   });
 }
 function setProcessing(on) {
@@ -515,7 +537,9 @@ async function handleLayerMask(msg) {
             bottom: maskTop + msg.height,
           },
         });
-        try { maskData.dispose(); } catch (e) {}
+        try {
+          maskData.dispose();
+        } catch (e) {}
         updateStatus("subject mask applied");
         sendStatus("subject mask applied");
         sendToServer(JSON.stringify({ type: "done", message: "DONE" }));
@@ -708,7 +732,7 @@ async function handlePutImage(msg) {
             updateStatus("mask");
             sendStatus("masking complete");
             await sleep(3000);
-              // Resize the restored layer back to the original selection size.
+            // Resize the restored layer back to the original selection size.
             try {
               const _layer = doc.layers.find(
                 (l) => l.id === lastFaceRestoreLayerId,
@@ -954,7 +978,14 @@ const ADJUST_CHANNELS = {
     step: 0.05,
     decimals: 2,
   },
-  offset: { kind: "exposure", key: "offset", min: -0.5, max: 0.5, step: 0.005, decimals: 3 },
+  offset: {
+    kind: "exposure",
+    key: "offset",
+    min: -0.5,
+    max: 0.5,
+    step: 0.005,
+    decimals: 3,
+  },
   gamma: {
     kind: "exposure",
     key: "gammaCorrection",
@@ -1047,9 +1078,9 @@ async function getAdjustmentDescriptor() {
       { synchronousExecution: true },
     );
     const out = res && res[0];
-    if (out && (out.adjustment !== undefined || shadowOrMidtones(out))) return out;
+    if (out && (out.adjustment !== undefined || shadowOrMidtones(out)))
+      return out;
   } catch (e) {
-
     // No adjustment layer selected; fall through to the plain layer get.
   }
   try {
@@ -1082,7 +1113,8 @@ async function applyAdjustments(batch) {
             return;
           }
           if (item.info.kind === "hueSaturation") await nudgeHueSat(desc, item);
-          else if (item.info.kind === "exposure") await nudgeExposure(desc, item);
+          else if (item.info.kind === "exposure")
+            await nudgeExposure(desc, item);
           else await nudgeColorBalance(desc, item);
         }
       },
@@ -1108,7 +1140,9 @@ const HUE_SAT_KEYS = ["hue", "saturation", "lightness"];
 const CUSTOM_PRESET = { _enum: "presetKindType", _value: "presetKindCustom" };
 
 function shadowOrMidtones(obj) {
-  return !!obj && (obj.shadowLevels || obj.midtoneLevels || obj.highlightLevels);
+  return (
+    !!obj && (obj.shadowLevels || obj.midtoneLevels || obj.highlightLevels)
+  );
 }
 
 function isHueSatChannel(obj) {
@@ -1159,7 +1193,9 @@ function hueSatMaster(desc) {
 async function nudgeHueSat(desc, item) {
   const master = hueSatMaster(desc);
   if (!master) {
-    sendError(`adjust: not hue/saturation: ${JSON.stringify(desc).slice(0, 300)}`);
+    sendError(
+      `adjust: not hue/saturation: ${JSON.stringify(desc).slice(0, 300)}`,
+    );
     return;
   }
   const key = item.info.key;
@@ -1215,7 +1251,8 @@ function exposureValues(ch) {
   return {
     exposure: Number(ch && ch.exposure) || 0,
     offset: Number(ch && ch.offset) || 0,
-    gammaCorrection: ch && ch.gammaCorrection !== undefined ? Number(ch.gammaCorrection) : 1,
+    gammaCorrection:
+      ch && ch.gammaCorrection !== undefined ? Number(ch.gammaCorrection) : 1,
   };
 }
 
@@ -1240,7 +1277,10 @@ async function nudgeExposure(desc, item) {
   values[key] = value;
 
   const build = (extra) => Object.assign({ _obj: "exposure" }, values, extra);
-  const attempts = [() => build({ presetKind: CUSTOM_PRESET }), () => build({})];
+  const attempts = [
+    () => build({ presetKind: CUSTOM_PRESET }),
+    () => build({}),
+  ];
   let got = before;
   for (const attempt of attempts) {
     try {
@@ -1266,7 +1306,11 @@ async function readExposure(key) {
 async function nudgeColorBalance(desc, item) {
   const range = item.range;
   const balance = channelDescriptor(desc);
-  if (!balance || balance._obj !== "colorBalance" || !Array.isArray(balance[range])) {
+  if (
+    !balance ||
+    balance._obj !== "colorBalance" ||
+    !Array.isArray(balance[range])
+  ) {
     sendError(
       `adjust: not color balance: ${JSON.stringify(balance).slice(0, 300)}`,
     );
@@ -1292,7 +1336,8 @@ async function nudgeColorBalance(desc, item) {
   await setAdjustment(to);
 
   const after = channelDescriptor(await getAdjustmentDescriptor());
-  const got = after && Array.isArray(after[range]) ? after[range][item.info.index] : null;
+  const got =
+    after && Array.isArray(after[range]) ? after[range][item.info.index] : null;
   if (got !== value) {
     sendError(`adjust: ${item.channel} stayed at ${got} (wanted ${value})`);
     return;
@@ -1314,7 +1359,22 @@ async function setAdjustment(to) {
     { synchronousExecution: true },
   );
 }
+async function handleScriptLib(msg) {
+  let libscript = msg.script;
+  interpreter.run(`${libscript}`);
+}
+async function handleScript(msg) {
+  let script = msg.script;
 
+  console.log("Executing ");
+  interpreter.run(`
+    "use strict";
+    async function userCode(){${script}};
+    exports.returnValue = userCode();
+`);
+  const res = await interpreter.exports.returnValue;
+  console.log(res);
+}
 async function handleBatchPlay(msg) {
   const commands = Array.isArray(msg.commands) ? msg.commands : [msg.commands];
   if (!commands.length) return;
