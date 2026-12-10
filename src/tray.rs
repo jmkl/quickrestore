@@ -7,20 +7,29 @@
 
 use std::sync::mpsc;
 
+use crossbeam_channel::Sender;
 use eframe::egui;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::consts::{BG, FG};
 
 const TRAY_ID: &str = "quickrestore";
 const MENU_SHOW: &str = "show";
+const MENU_RELOAD: &str = "remapme-reload";
+const MENU_OPEN_CONFIG: &str = "remapme-open-config";
+const MENU_OVERLAY: &str = "remapme-overlay";
+const MENU_PAUSE: &str = "remapme-pause";
 const MENU_QUIT: &str = "quit";
 
 /// What the user picked in the tray menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAction {
     Show,
+    ReloadConfig,
+    OpenConfig,
+    ToggleOverlay,
+    TogglePause,
     Quit,
 }
 
@@ -28,20 +37,41 @@ pub enum TrayAction {
 pub struct Tray {
     // Dropping this removes the icon from the notification area.
     _icon: TrayIcon,
+    overlay: CheckMenuItem,
+    pause: CheckMenuItem,
 }
 
 impl Tray {
-    pub fn new(ctx: &egui::Context, tx: mpsc::Sender<TrayAction>) -> anyhow::Result<Self> {
+    pub fn new(ctx: &egui::Context, tx: Sender<TrayAction>) -> anyhow::Result<Self> {
         let show = MenuItem::with_id(MENU_SHOW, "Show", true, None);
+        let reload = MenuItem::with_id(MENU_RELOAD, "Reload config", true, None);
+        let open = MenuItem::with_id(MENU_OPEN_CONFIG, "Open config", true, None);
+        let overlay =
+            CheckMenuItem::with_id(MENU_OVERLAY, "Always show overlay", true, false, None);
+        let pause = CheckMenuItem::with_id(MENU_PAUSE, "Pause remapper", true, false, None);
+
         let quit = MenuItem::with_id(MENU_QUIT, "Quit", true, None);
 
         let menu = Menu::new();
-        menu.append_items(&[&show, &quit])?;
+        menu.append_items(&[
+            &MenuItem::with_id("title", "RemapMe", false, None),
+            &reload,
+            &open,
+            &overlay,
+            &pause,
+            &PredefinedMenuItem::separator(),
+            &show,
+            &quit,
+        ])?;
 
         let ctx = ctx.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             let action = match event.id.0.as_str() {
                 MENU_SHOW => TrayAction::Show,
+                MENU_RELOAD => TrayAction::ReloadConfig,
+                MENU_OPEN_CONFIG => TrayAction::OpenConfig,
+                MENU_OVERLAY => TrayAction::ToggleOverlay,
+                MENU_PAUSE => TrayAction::TogglePause,
                 MENU_QUIT => TrayAction::Quit,
                 _ => return,
             };
@@ -58,7 +88,21 @@ impl Tray {
             .with_icon(badge_icon())
             .build()?;
 
-        Ok(Self { _icon: icon })
+        Ok(Self {
+            _icon: icon,
+            overlay,
+            pause,
+        })
+    }
+
+    /// Reflect remapme's actual state after a tray toggle rather than assuming
+    /// that every menu click changed it.
+    pub fn set_overlay_checked(&self, checked: bool) {
+        self.overlay.set_checked(checked);
+    }
+
+    pub fn set_pause_checked(&self, checked: bool) {
+        self.pause.set_checked(checked);
     }
 }
 

@@ -1,0 +1,25 @@
+env.CARGO_TERM_COLOR = "always"
+
+[jobs.eui]
+command = [
+    "cargo", "run",
+    "--message-format=short",
+    "--bin",
+    "eui"
+
+]
+[jobs.eui-r]
+command = [
+    "cargo", "run",
+    "--release",
+    "--message-format=short",
+    "--bin",
+    "eui"
+
+]
+need_stdout = true
+allow_warnings = true
+background = false
+on_change_strategy = "kill_then_restart"
+# kill = ["pkill", "-TERM", "-P"]
+scroll_anchor = "auto"

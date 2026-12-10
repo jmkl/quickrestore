@@ -16,11 +16,13 @@ arboard = "3"
 anyhow = "1"
 eframe = "0.36"
 tray-icon = "0.26"
+ab_glyph = "0.2.32"
 winit = "0.30"
 wry = "0.57.0"
 toml = "0.8"
 remapme = {path = "../remapme"}
-
+gui = {path = "../ui/crates/gui",features = ["webview"]}
+crossbeam-channel = "0.5.17"
 [dependencies.windows]
 path = "../windows-rs/crates/libs/windows"
 features = [

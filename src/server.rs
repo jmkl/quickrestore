@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use compnode_mask::{Image as MaskImage, subject_onnx};
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use eframe::egui;
 use image::{ImageBuffer, Rgba};
 use rembg_core::{BirefNet, FaceDetector, Gfpgan, Gpen, Realesrgan, RemoveBg};
@@ -9,16 +10,21 @@ use serde_json::Value;
 use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tungstenite::{Message, accept};
+
+pub enum UiContext<'a> {
+    Egui(&'a egui::Context),
+    None,
+}
 
 use crate::config::{
     BackgroundRemovalModel, Config, FaceRestoreModel, OperationOptions, SubjectModel,
 };
 use crate::model::{Cmd, ProgressStatus, Status};
-use crate::ps;
+use crate::{eui, ps};
 
 /// A connection is served by a single thread: it blocks in `read` for at most this
 /// long, then drains whatever the UI queued for Photoshop.
@@ -38,7 +44,7 @@ fn aborted() -> bool {
 }
 
 /// Ends the current request early if the abort button was pressed.
-fn stop_if_aborted(status: &mpsc::Sender<ProgressStatus>, cmd_tx: &SyncSender<Cmd>) -> bool {
+fn stop_if_aborted(status: &Sender<ProgressStatus>, cmd_tx: &Sender<Cmd>) -> bool {
     if !aborted() {
         return false;
     }
@@ -215,12 +221,11 @@ impl Server {
     }
 
     pub fn run(
-        cmd_tx: SyncSender<Cmd>,
+        cmd_tx: Sender<Cmd>,
         cmd_rx: Receiver<Cmd>,
         model_root: String,
-        status: mpsc::Sender<ProgressStatus>,
-        selection: mpsc::Sender<bool>,
-        ui: egui::Context,
+        status: Sender<ProgressStatus>,
+        ui: UiContext<'_>,
     ) {
         let listener = match TcpListener::bind("127.0.0.1:9001") {
             Ok(l) => l,
@@ -233,27 +238,20 @@ impl Server {
 
         loop {
             match listener.accept() {
-                Ok((stream, _)) => Server::serve(
-                    &cmd_tx,
-                    &cmd_rx,
-                    &model_root,
-                    &status,
-                    &selection,
-                    &ui,
-                    stream,
-                ),
+                Ok((stream, _)) => {
+                    Server::serve(&cmd_tx, &cmd_rx, &model_root, &status, &ui, stream)
+                }
                 Err(e) => set_status(&status, ps!(format!("Accept error: {}", e))),
             }
         }
     }
 
     fn serve(
-        cmd_tx: &SyncSender<Cmd>,
+        cmd_tx: &Sender<Cmd>,
         cmd_rx: &Receiver<Cmd>,
         model_root: &str,
-        status: &mpsc::Sender<ProgressStatus>,
-        selection: &mpsc::Sender<bool>,
-        ui: &egui::Context,
+        status: &Sender<ProgressStatus>,
+        ui: &UiContext<'_>,
         stream: TcpStream,
     ) {
         if let Err(e) = stream.set_read_timeout(Some(READ_TIMEOUT)) {
@@ -286,7 +284,7 @@ impl Server {
 
             match ws.read() {
                 Ok(Message::Text(text)) => {
-                    Server::handle_message(cmd_tx, model_root, &text, status, selection, ui);
+                    Server::handle_message(cmd_tx, model_root, &text, status, &ui);
                 }
                 Ok(Message::Close(_)) => break,
                 Ok(_) => {}
@@ -300,12 +298,11 @@ impl Server {
     }
 
     fn handle_message(
-        cmd_tx: &SyncSender<Cmd>,
+        cmd_tx: &Sender<Cmd>,
         model_root: &str,
         text: &str,
-        status: &mpsc::Sender<ProgressStatus>,
-        selection: &mpsc::Sender<bool>,
-        ui: &egui::Context,
+        status: &Sender<ProgressStatus>,
+        ui: &UiContext<'_>,
     ) {
         let v: Value = match serde_json::from_str(text) {
             Ok(v) => v,
@@ -320,7 +317,7 @@ impl Server {
                     // A pipeline is still running. Tell Photoshop instead of
                     // starting a second one. Don't touch ABORTED here: the
                     // running pipeline has to see it at its next checkpoint.
-                    set_status(status, ps!(Status::Processing, "already processing"));
+                    set_status(status, ps!(Status::Idle, "already processing"));
                     let _ = cmd_tx.try_send(Cmd::SendText(
                         serde_json::json!({ "type": "error", "message": "already processing" })
                             .to_string(),
@@ -337,7 +334,7 @@ impl Server {
                     ));
                     return;
                 }
-                set_status(status, ps!(Status::Processing, "selection"));
+                set_status(status, ps!(Status::Idle, "selection"));
                 let w = v.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                 let h = v.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                 let components = v.get("components").and_then(|x| x.as_u64()).unwrap_or(3) as u8;
@@ -468,14 +465,20 @@ impl Server {
             }
             Some("selection_state") => {
                 let active = v.get("active").and_then(|x| x.as_bool()).unwrap_or(false);
-                let _ = selection.send(active);
+                set_status(status, ps!(Status::Idle, "selection change", active));
+                // let _ = selection.send(active);
                 // The winit loop sleeps while idle; without this the toolbar
                 // only redraws on the next mouse move (e.g. hovering the title).
-                ui.request_repaint();
+                match ui {
+                    UiContext::Egui(context) => {
+                        context.request_repaint();
+                    }
+                    UiContext::None => {}
+                }
             }
             Some("status") => {
                 let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or("");
-                set_status(status, ps!(Status::Processing, msg.to_string()));
+                set_status(status, ps!(Status::Idle, msg.to_string()));
             }
             Some("error") => {
                 let msg = v
@@ -498,8 +501,8 @@ impl Server {
     }
 
     fn process_pipeline(
-        cmd_tx: SyncSender<Cmd>,
-        status: mpsc::Sender<ProgressStatus>,
+        cmd_tx: Sender<Cmd>,
+        status: Sender<ProgressStatus>,
         model_root: &str,
         x: i32,
         y: i32,
@@ -681,8 +684,8 @@ impl Server {
     /// Runs select-subject ONNX inference on the provided image bytes and
     /// returns the result as a grayscale layer mask sent back to Photoshop.
     fn process_subject(
-        cmd_tx: SyncSender<Cmd>,
-        status: mpsc::Sender<ProgressStatus>,
+        cmd_tx: Sender<Cmd>,
+        status: Sender<ProgressStatus>,
         model_root: &str,
         x: i32,
         y: i32,
@@ -816,8 +819,8 @@ impl Server {
     /// Runs select-subject ONNX inference on the active layer's full content
     /// and returns the result as a grayscale layer mask sent back to Photoshop.
     fn process_layer_subject(
-        cmd_tx: SyncSender<Cmd>,
-        status: mpsc::Sender<ProgressStatus>,
+        cmd_tx: Sender<Cmd>,
+        status: Sender<ProgressStatus>,
         model_root: &str,
         x: i32,
         y: i32,
@@ -955,7 +958,7 @@ impl Server {
     }
 
     pub(crate) fn send_image(
-        cmd_tx: &SyncSender<Cmd>,
+        cmd_tx: &Sender<Cmd>,
         name: &str,
         w: u32,
         h: u32,
@@ -997,7 +1000,7 @@ impl Server {
 
     /// Sends a grayscale layer mask back to Photoshop.
     pub(crate) fn send_layer_mask(
-        cmd_tx: &SyncSender<Cmd>,
+        cmd_tx: &Sender<Cmd>,
         name: &str,
         w: u32,
         h: u32,
@@ -1048,7 +1051,7 @@ impl Server {
         img.save(&path).ok()?;
         Some(path.to_string_lossy().to_string())
     }
-    pub fn save_gpt_image(cmd_tx: &SyncSender<Cmd>, canvas_img: CanvasImage) -> Result<()> {
+    pub fn save_gpt_image(cmd_tx: &Sender<Cmd>, canvas_img: CanvasImage) -> Result<()> {
         let output_dir = Config::output_dir();
         let _counter = {
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -1109,6 +1112,6 @@ impl Server {
     }
 }
 
-fn set_status(status: &mpsc::Sender<ProgressStatus>, msg: ProgressStatus) {
+fn set_status(status: &Sender<ProgressStatus>, msg: ProgressStatus) {
     let _ = status.send(msg);
 }

@@ -9,6 +9,7 @@
 //   { type: "image_copied", request_id, base64, mime_type, width, height }
 //   { type: "bridge_error", request_id, error }
 (() => {
+    console.log("Yeah boi");
   if (window.top !== window || window.__gpasteLoaded) return;
   window.__gpasteLoaded = true;
 
@@ -324,4 +325,5 @@
   window.abortPrompt = abortPrompt;
 
   post({ type: "ready", url: location.href });
+  console.log("Yeah boi");
 })();

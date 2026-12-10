@@ -1,11 +1,9 @@
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
+use serde_json::{Value, json};
 use std::{
-    fs,
-    sync::mpsc::{self, TrySendError},
-    thread,
+    fs, thread,
     time::{Duration, Instant},
 };
-
-use serde_json::{Value, json};
 
 use crate::model::Cmd;
 
@@ -36,27 +34,32 @@ fn init_script_folder() -> Option<std::path::PathBuf> {
     Some(dir)
 }
 
-pub fn spawn(cmd_tx: mpsc::SyncSender<Cmd>, ps_rx: mpsc::Receiver<bool>) {
+pub fn spawn(cmd_tx: Sender<Cmd>, ps_rx: Receiver<bool>) {
     let cmd_tx = cmd_tx.clone();
     let script_tx = cmd_tx.clone();
 
     // Wait for the plugin's per-connection "connected" report, then hand the
     // shared script library to the interpreter. Re-runs on every connect so a
     // fresh script starts clean.
-    std::thread::spawn(move || loop {
-        let Ok(true) = ps_rx.recv() else {
-            break;
-        };
-        if let Some(dir) = init_script_folder() {
-            let file = dir.join("lib.js");
-            if let Ok(script) = std::fs::read_to_string(&file) {
-                let _ = send(json!({ "type": "scriptlib", "script": script }), &script_tx);
+    std::thread::spawn(move || {
+        loop {
+            let Ok(true) = ps_rx.recv() else {
+                break;
+            };
+            if let Some(dir) = init_script_folder() {
+                let file = dir.join("lib.js");
+                if let Ok(script) = std::fs::read_to_string(&file) {
+                    let _ = send(json!({ "type": "scriptlib", "script": script }), &script_tx);
+                }
             }
         }
     });
 
     std::thread::spawn(move || {
         remapme::builder()
+            // QuickRestore owns the single tray icon and exposes remapme's
+            // controls alongside its own Show/Quit actions.
+            .tray(false)
             .on_actions(move |action| match action {
                 UserAction::Batchplay(payload) => batchplay(&payload, &cmd_tx),
                 UserAction::Script(payload) => run_script(&payload, &cmd_tx),
@@ -67,7 +70,7 @@ pub fn spawn(cmd_tx: mpsc::SyncSender<Cmd>, ps_rx: mpsc::Receiver<bool>) {
 }
 
 /// Executes a `batchplay:` action (the text after the prefix).
-fn batchplay(cmd: &str, tx: &mpsc::SyncSender<Cmd>) {
+fn batchplay(cmd: &str, tx: &Sender<Cmd>) {
     let message = match build(cmd) {
         Ok(v) => v,
         Err(e) => {
@@ -80,7 +83,7 @@ fn batchplay(cmd: &str, tx: &mpsc::SyncSender<Cmd>) {
 
 /// Runs the user script registered as `script:<name>`; the file lives in
 /// `%USERPROFILE%\.config\remapme\scripts/<name>`.
-fn run_script(name: &str, tx: &mpsc::SyncSender<Cmd>) {
+fn run_script(name: &str, tx: &Sender<Cmd>) {
     let Some(dir) = init_script_folder() else {
         return;
     };
@@ -93,7 +96,7 @@ fn run_script(name: &str, tx: &mpsc::SyncSender<Cmd>) {
 /// The queue is only drained while Photoshop is connected, so never block the
 /// key worker for long: a dropped step during a fast spin is better than a
 /// frozen macro pad.
-fn send(message: Value, tx: &mpsc::SyncSender<Cmd>) {
+fn send(message: Value, tx: &Sender<Cmd>) {
     let text = message.to_string();
     let deadline = Instant::now() + Duration::from_millis(200);
     loop {
