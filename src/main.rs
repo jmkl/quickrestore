@@ -1,20 +1,11 @@
-mod anim_helper;
 mod canvas;
 mod config;
-mod consts;
 mod eui;
-mod gpt;
-mod gui_eframe;
-mod model;
-mod platform;
 mod remapme_helper;
 mod server;
-mod tray;
 mod utils;
-mod widget;
-
 use crate::config::Config;
-use crate::model::{Cmd, ProgressStatus, Status};
+use crate::eui::data::{Cmd, ProgressStatus, Status};
 use crate::server::Server;
 use crossbeam_channel::{Sender, unbounded};
 use eui::panel::AppPanel;
@@ -30,7 +21,6 @@ fn spawn_server(model_root: String, status_tx: Sender<ProgressStatus>) -> Sender
             rx,
             model_root,
             status_tx,
-            server::UiContext::None,
         );
     });
     cmd_tx
@@ -43,7 +33,6 @@ fn main() -> anyhow::Result<()> {
 
     let (status_tx, status_rx) = unbounded::<ProgressStatus>();
     let (remapme_tx, remapme_rx) = unbounded::<bool>();
-    let _ = status_tx.send(ps!(format!("Using model root: {model_root}")));
     Server::set_options(config.options());
     let cmd_tx = spawn_server(model_root, status_tx);
     let cmd_remap = cmd_tx.clone();

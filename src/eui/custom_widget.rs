@@ -1,11 +1,14 @@
 use crate::eui::data::AppMessage;
+use crate::eui::data::Status::Processing;
 use crate::eui::panel::AppPanel;
-use crate::model::Status::Processing;
 use gui::prelude::*;
-use gui::widgets::{self as w, theme as t};
+use gui::widgets::{self as w, Slider, theme as t};
 use gui::{CursorIcon, Icon};
 use std::rc::Rc;
-
+pub enum Direction {
+    LtR,
+    RtL,
+}
 pub fn icon_tabs<M: Clone + 'static>(
     icons: &[&Icon],
     selected: usize,
@@ -19,10 +22,21 @@ pub fn icon_tabs<M: Clone + 'static>(
         .p(1.0)
         .rounded(t::radius_box())
         .bg(t::surface_deep())
+        .child(
+            div()
+                .top(-0.55)
+                .rounded(0.5)
+                .left(1. + selected as f32 * 6.)
+                .absolute()
+                .layout_transition(380.0)
+                .ease(Easing::spring(0.35))
+                .h(5.)
+                .w(5.)
+                .bg(t::accent()),
+        )
         .children(icons.iter().enumerate().map(|(i, l)| {
             let ic = (**l).clone();
             let f = on_select.clone();
-            let sel = i == selected;
             div()
                 .id(i)
                 .gap(1.)
@@ -31,30 +45,13 @@ pub fn icon_tabs<M: Clone + 'static>(
                 .flex_col()
                 .px(1.)
                 .rounded(t::radius_field())
-                .bg(if sel {
-                    t::surface_hi()
-                } else {
-                    Color::TRANSPARENT
-                })
                 .cursor(CursorIcon::Pointer)
-                .hover(|s| s.bg(t::surface()))
-                .focus(|s| s.border(2.0))
-                .transition(120.0)
                 .child(
                     gui::ui::icon(ic)
                         .size(3.)
-                        .hover(move |s| s.text_color(t::danger()))
+                        .hover(|s| s.text_color(t::danger()))
                         .transition(100.)
-                        .text_color(t::text())
-                        .animate(Animation::fade_in(300.)),
-                )
-                .child(
-                    div()
-                        .transition(100.)
-                        .w_full()
-                        .animate(Animation::fade_in(300.))
-                        .h_px(2.)
-                        .bg(if sel { t::accent() } else { t::border() }),
+                        .text_color(if selected==i{t::bg()}else{t::text()})
                 )
                 .on_click_with(move || f(i))
         }))
@@ -82,12 +79,18 @@ pub fn btn<M: Clone + 'static>(label: impl Into<String>, msg: M) -> Element<M> {
 }
 
 impl AppPanel {
-    pub fn ic_btn(&self, ic: Icon) -> Element<AppMessage> {
+    pub fn ic_btn(&self, ic: Icon, dir: Direction, delay: f32) -> Element<AppMessage> {
         let (col, stat, opacity) = match &self.ps_status.processing_status {
             Processing => (t::danger(), true, 0.5),
             _ => (t::text(), false, 1.0),
         };
+        let (ent, ext) = match dir {
+            Direction::LtR => (-100., -100.),
+            Direction::RtL => (100., 100.),
+        };
         div()
+            .enter(Animation::slide_in(ent, 0., 200.0).delay(delay * 2.))
+            .exit(Animation::slide_out(ext, 0., 180.0).delay(delay * 2.))
             .disabled(stat)
             .opacity(opacity)
             .p((1.0, 2.0))
@@ -96,9 +99,7 @@ impl AppPanel {
                 gui::ui::icon(ic)
                     .size(3.)
                     .hover(move |s| s.text_color(t::danger()))
-                    .transition(100.)
-                    .text_color(col)
-                    .animate(Animation::fade_in(300.)),
+                    .text_color(col),
             )
             .cursor(gui::CursorIcon::Pointer)
     }
@@ -129,3 +130,5 @@ impl AppPanel {
             .child(div().w_full().h(1.).hover(|f| f.bg(t::accent())))
     }
 }
+
+

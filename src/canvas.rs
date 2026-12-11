@@ -14,11 +14,12 @@ pub enum Typeface {
     UniSans,
     Anton,
 }
+// export type TemplateLine = { id: number, text: string, scale: number, font_size?: number, font_height?: number, italic: boolean, include: boolean, };
 
 #[derive(Clone, Debug)]
 pub struct TemplateLine {
     pub text: String,
-    pub scale: usize, // index into the RANGE_* tables (0..=5)
+    pub scale: usize,
     pub include: bool,
     pub italic: bool,
 }
@@ -167,7 +168,7 @@ pub fn draw_text<F: Font>(
 
 // ----------------------------------------------------------------- render ---
 
-fn scale_for(index: usize, typeface: Typeface) -> f32 {
+pub fn scale_for(index: usize, typeface: Typeface) -> f32 {
     match typeface {
         Typeface::UniSans => RANGE_UNISANS[index],
         Typeface::Anton => RANGE_ANTON[index],
@@ -197,7 +198,8 @@ pub fn draw_scale_legend(canvas: &mut Canvas, fonts: &Fonts, scales: &[usize]) {
     }
 }
 
-struct LineData<'a> {
+#[derive(Clone)]
+pub struct LineData<'a> {
     words: Vec<String>,
     font_size: f32,
     line_height: f32,
@@ -205,9 +207,38 @@ struct LineData<'a> {
     font: &'a FontRef<'a>,
 }
 
-pub fn draw_text_block(
+pub fn linedata<'a>(
+    lines: &Vec<TemplateLine>,
+    fonts: &'a Fonts,
+    typeface: Typeface,
+) -> Vec<LineData<'a>> {
+    let is_anton = typeface == Typeface::Anton;
+    lines
+        .iter()
+        .filter(|l| l.include)
+        .map(|l| {
+            let font_size = (BASE_HEIGHT as f32 / 169.0) * scale_for(l.scale, typeface);
+            let font = match typeface {
+                Typeface::Anton => &fonts.anton,
+                Typeface::UniSans if l.italic => {
+                    fonts.uni_sans_italic.as_ref().unwrap_or(&fonts.uni_sans)
+                }
+                Typeface::UniSans => &fonts.uni_sans,
+            };
+            LineData {
+                words: l.text.split(' ').map(|w| w.to_uppercase()).collect(),
+                font_size,
+                line_height: if is_anton { font_size } else { font_size * 0.9 },
+                word_gap: font_size * 0.05,
+                font,
+            }
+        })
+        .collect()
+}
+
+pub fn draw_text_block<'a>(
     canvas: &mut Canvas,
-    fonts: &Fonts,
+    fonts: &'a Fonts,
     lines: &[TemplateLine],
     typeface: Typeface,
 ) {

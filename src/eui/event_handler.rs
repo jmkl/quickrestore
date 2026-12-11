@@ -1,16 +1,15 @@
 use crate::canvas::TemplateLine;
 use crate::eui::bridge;
+use crate::eui::data::Cmd;
 use crate::eui::data::*;
+use crate::eui::data::{ProgressStatus,RawfilterData, Status};
 use crate::eui::{data::AppMessage, panel::AppPanel};
-use crate::model::Cmd;
-use crate::model::{ProgressStatus, Status};
-use crate::ps;
-use crate::send_to_ps;
+use crate::{ps, send_to_ps};
 use crate::server::CanvasImage;
 use crate::server::Server;
 use crate::utils;
 use gui::prelude::*;
-use serde_json::json;
+use serde_json::{Value, json};
 impl AppPanel {
     pub fn handle_event(&mut self, msg: AppMessage) {
         match msg {
@@ -18,9 +17,6 @@ impl AppPanel {
                 self.expand_button = bool;
             }
 
-            AppMessage::ToggleChatGPT => {
-                self.show_webpanel = !self.show_webpanel;
-            }
             AppMessage::ToggleWindowSize => {
                 if self.win_size == WIN_SIZE_CAP[0] {
                     self.win_size = WIN_SIZE_CAP[1]
@@ -30,9 +26,39 @@ impl AppPanel {
                 window().set_size(self.win_size.0, self.win_size.1);
             }
             AppMessage::ProxyEvent(status) => {
-                println!("[UPDATESTATUS] {:?}", status);
-                self.statusbar_text = format!("{}", &status.get_status());
-                self.ps_status = status;
+
+                let s = status.get_status();
+                match serde_json::from_str::<Value>(&s) {
+                    Ok(value) => match value {
+                        Value::Object(map) => {
+                             let s_type = map.get("status_type").and_then(|x| x.as_str()).unwrap_or("");
+                             match s_type {
+                                 "rawfilter"=>{
+                                     if let Some(data)= map.get("value"){
+                                         if let Ok(rawfilter) = serde_json::from_value::<RawfilterData>(data.clone()){
+                                             self.rawfilter.data = rawfilter.into_items();
+                                         }
+                                     }
+                                 }
+                                 _=>{
+                                     self.statusbar_text = format!("{}", &s);
+                                     self.ps_status = status;
+                                 }
+                             }
+
+
+
+                        }
+                        _ => {
+                            self.statusbar_text = format!("{}", &s);
+                            self.ps_status = status;
+                        }
+                    },
+                    Err(_) => {
+                        self.statusbar_text = format!("{}", &s);
+                        self.ps_status = status;
+                    }
+                };
             }
             AppMessage::Close => window().close(),
             AppMessage::Tab(tab) => {
@@ -43,7 +69,7 @@ impl AppPanel {
                 send_to_ps!(self, "get_selection");
             }
             AppMessage::ToggleSettings => {
-                self.show_webpanel = false;
+                self.show_webpanel = !self.show_webpanel;
             }
             AppMessage::UpdateSettings(what) => {
                 match what {
@@ -138,6 +164,31 @@ impl AppPanel {
                 self.thumbnail.dirty = true;
                 self.render_preview();
             }
+            AppMessage::AppendSmartObject((template, folder)) => {
+                let template_data = json!({
+                    "type":"append_smartobject",
+                    "value":{
+                        "name":template,
+                        "name":folder,
+                    }
+                });
+                send_to_ps!(self, template_data);
+            }
+            AppMessage::CreateTemplate(template) => {
+                if self.thumbnail_template.text().is_empty() {
+                    return;
+                }
+
+                let template_data = json!({
+                    "type":"create_thumbnail",
+                    "value":{
+                        "name":template,
+                        "content": &self.thumbnail.modify(),
+                        "kcp":template.contains("KCP")
+                    }
+                });
+                send_to_ps!(self, template_data);
+            }
             AppMessage::ThumbnailTemplate(text_field) => {
                 self.thumbnail_template = text_field;
 
@@ -165,7 +216,21 @@ impl AppPanel {
                         self.textures.latest_category = Some(f);
                         self.textures.refresh_textures();
                     }
-                    TM::TextureGo(idx) => {
+                    TM::TextureEnter(idx) => {
+                        if let Some(i) = self.textures.texture_hits.get(idx) {
+                            if let Some(name) = i.filepath.rsplit('\\').next() {
+                                let template_data = json!({
+                                    "type":"append_smartobject",
+                                    "value":{
+                                        "name":name,
+                                        "folder":i.category,
+                                    }
+                                });
+                                println!("send it {}", &template_data);
+                                send_to_ps!(self, template_data);
+                            }
+                        }
+
                         self.textures.grid_active = Some(idx);
                     }
                     TM::TextureActive(i) => self.textures.grid_active = Some(i),
@@ -185,7 +250,18 @@ impl AppPanel {
                         self.textures.grid_page = 0;
                         self.textures.refresh_smartobject();
                     }
-                    SM::SmartObjectGo(idx) => {
+                    SM::SmartObjectEnter(idx) => {
+                        if let Some(i) = self.textures.smartobject_hits.get(idx) {
+                            let template_data = json!({
+                                "type":"append_smartobject",
+                                "value":{
+                                    "name":i.filepath,
+                                    "folder":null,
+                                }
+                            });
+                            println!("send it {}", &template_data);
+                            send_to_ps!(self, template_data);
+                        }
                         self.textures.grid_active = Some(idx);
                     }
                     SM::SmartObjectActive(i) => self.textures.grid_active = Some(i),
@@ -232,9 +308,9 @@ impl AppPanel {
                                     height,
                                 },
                             ) {
-                                ps!(self, Status::Idle, format!("Error {}", err));
+                                ps!(self, Idle, format!("Error {}", err));
                             } else {
-                                ps!(self, Status::Error, format!("Got image {width}x{height}"));
+                                ps!(self, Error, format!("Got image {width}x{height}"));
                             };
                         }
                         bridge::GptEvent::Error { id, message } => {
@@ -268,6 +344,21 @@ impl AppPanel {
                 }
                 WebEvent::Crashed(_) => {}
             },
+
+            AppMessage::RawFilter(item, pos) => {
+                if let Some(rf) = self.rawfilter.data.iter_mut().find(|f| f.name == item) {
+                    rf.value = pos;
+                }
+            }
+            AppMessage::ColorSlider(range) => {
+                self.color_ranges = range;
+            }
+            AppMessage::Colors(colors) => {
+                self.colors = colors;
+            }
+            AppMessage::ColorDialog(bool) => {
+                self.color_dialog = bool;
+            }
         }
     }
 }

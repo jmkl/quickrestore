@@ -5,13 +5,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-/// One JSON file holds every user-editable setting: model path, pipeline
-/// choices and saved prompts. It lives in the roaming app-data folder so it is
-/// easy to find and edit (`%APPDATA%\QuickRestore\config.json`).
 const CONFIG_FILE: &str = "config.json";
-/// Previous locations, migrated on first launch.
-const LEGACY_CONFIG_FILE: &str = "quickstore_config.json";
-const LEGACY_MODEL_FILE: &str = "quickrestore.json";
 const DEFAULT_MODEL_ROOT: &str = "E:\\_CODE\\rust\\rembg\\models";
 
 /// Which model runs the face-restore stage.
@@ -186,7 +180,7 @@ impl Config {
                     ConfigItem::default()
                 }
             },
-            Err(_) => Config::migrate_legacy().unwrap_or_default(),
+            Err(_) => ConfigItem::default(),
         };
 
         let mut config = Self { item, path };
@@ -290,37 +284,8 @@ impl Config {
         Ok(())
     }
 
-    /// Pulls settings from the old split files (settings in the output folder,
-    /// model path next to the executable). The old files are left untouched.
-    fn migrate_legacy() -> Option<ConfigItem> {
-        let mut item = ConfigItem::default();
-        let mut found = false;
 
-        let legacy_settings = Config::output_dir().join(LEGACY_CONFIG_FILE);
-        if let Ok(text) = fs::read_to_string(&legacy_settings) {
-            if let Ok(old) = serde_json::from_str::<ConfigItem>(&text) {
-                item = old;
-                found = true;
-            }
-        }
 
-        if let Some(model) = Config::legacy_model_root() {
-            item.model_root = model;
-            found = true;
-        }
-
-        found.then_some(item)
-    }
-
-    fn legacy_model_root() -> Option<String> {
-        let path = std::env::current_exe()
-            .ok()?
-            .parent()?
-            .join(LEGACY_MODEL_FILE);
-        let text = fs::read_to_string(path).ok()?;
-        let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-        json.get("model")?.as_str().map(str::to_owned)
-    }
 
     /// Rendered images (face restore, remove-bg, GPT) go here; kept separate
     /// from the config file so the settings stay easy to find.

@@ -1,11 +1,12 @@
 #[allow(dead_code, unused)]
 use crate::canvas::{Canvas, Fonts, TemplateLine, Typeface, draw_scale_legend, draw_text_block};
-use crate::model::ProgressStatus;
 use compnode_textures::{Page, SmartObject, Texture, TexturesDatabase, timed};
 use gui::Icon;
 use gui::core::{Image, ImageFit};
 use gui::prelude::*;
-use gui::widgets::{TextField, theme as t};
+use gui::widgets::TextField;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -26,6 +27,28 @@ pub const TEXTURE_PAGE: usize = 50;
 pub const WIN_SIZE_CAP: &[(f32, f32); 2] = &[(300.0f32, 600.0f32), (300.0f32, 50.0f32)];
 pub const BASE_WIDTH: u32 = 192 * 2;
 pub const BASE_HEIGHT: u32 = 108 * 2;
+
+#[macro_export]
+macro_rules! ps {
+    ($self:ident,$stat:ident,$status:expr) => {
+        $self.ps_status.processing_status = Status::$stat;
+        $self.ps_status.status = $status;
+    };
+    ($stat:ident,$status:expr) => {{
+        let p = ProgressStatus::new(Status::$stat, $status);
+        p
+    }}; //     ($proc:expr,$stat:expr) => {
+        //         ProgressStatus::new($proc, $stat)
+        //     };
+        //     ($stat:expr,$data:ident) => {
+        //         let mut status = ProgressStatus::new(Status::Error, $stat);
+        //         status.raw_data = $data;
+        //     };
+        //
+        //     ($stat:expr) => {
+        //         ProgressStatus::new(Status::Error, $stat)
+        //     };
+}
 
 macro_rules! define_select {
     ($name:ident, $message:ident, $items:expr,$sel:expr) => {
@@ -120,6 +143,8 @@ pub enum AppMessage {
     TagInput(TextField),
     Tab(usize),
     ThumbnailTemplate(TextField),
+    AppendSmartObject((String, Option<String>)),
+    CreateTemplate(String),
     ThumbnailTemplateTextSize(usize),
     SmartObjectMessage(SmartObjectMessage),
     TextureMessage(TextureMessage),
@@ -127,20 +152,23 @@ pub enum AppMessage {
     EscapeKey,
     ProxyEvent(ProgressStatus),
     Expand(bool),
-    ToggleChatGPT,
     ToggleWindowSize,
+    RawFilter(RawFilterItem, f32),
+    ColorSlider(RangeValue),
+    Colors([Color; 3]),
+    ColorDialog(bool),
 }
 #[derive(Clone)]
 pub enum TextureMessage {
     TextureQuery(String),
-    TextureGo(usize),
+    TextureEnter(usize),
     TextureActive(usize),
     TexturePage(i32),
 }
 #[derive(Clone)]
 pub enum SmartObjectMessage {
     SmartObjectQuery(TextField),
-    SmartObjectGo(usize),
+    SmartObjectEnter(usize),
     SmartObjectActive(usize),
     SmartObjectPage(i32),
 }
@@ -309,20 +337,97 @@ pub struct Icons {
     pub ic_triangle_alert: Icon,
     pub ic_chevron_left: Icon,
     pub ic_sun: Icon,
+    pub ic_sliders_horizontal: Icon,
 }
-
+const TEMPLATE: &[(&str, &str); 3] = &[
+    ("rhc", "RHC-RHC-2025-NEW.psd"),
+    ("repot", "RHC-DICECAR.psd"),
+    ("kcp", "KERENCADASPODCAST2026.psdt"),
+];
 pub struct Thumbnail {
     fonts: Option<Fonts<'static>>, // 'static works with include_bytes!
+    pub templates: Vec<(String, String)>,
     canvas: Canvas,
     pub lines: Vec<TemplateLine>,
     typeface: Typeface,
     pub dirty: bool,
 }
+// { text: "BREAKING", fontSize: 98, fontHeight: 72, italic: true },
+// { text: "NEWS", fontSize: 80, fontHeight: 59 },
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineData {
+    text: String,
+    font_size: f32,
+    font_height: f32,
+    word_gap: f32,
+    italic: bool,
+}
+
 impl Thumbnail {
+    //     pub fn modify(mut self) -> Template {
+    //         let keren_cadas = self.name.contains("KERENCADAS");
+    //         let gap = self.gap;
+    //         for t in &mut self.content {
+    //             if let Some(&fnt_size) = TEXT_SIZE.get(t.scale as usize) {
+    //                 t.font_size = Some(fnt_size);
+    //                 let which_font = match keren_cadas {
+    //                     true => FONT_ANTON,
+    //                     false => FONT_UNISANS,
+    //                 };
+    //                 t.font_height = Some(font_height(fnt_size as u32, which_font));
+    //             }
+    //         }
+    //         let total_height =
+    //             self.content
+    //                 .iter()
+    //                 .filter(|c| c.include)
+    //                 .enumerate()
+    //                 .fold(0, |acc, (i, line)| {
+    //                     let height = line.font_height.unwrap_or_default();
+    //                     let gap_amount = if i < self.content.len() - 1 { gap } else { 0 };
+    //                     acc + height + gap_amount
+    //                 });
+    //         self.total_height = Some(total_height);
+    //
+    //         self
+    //     }
+    //     #[allow(unused)]
+    //     pub fn stringify(self) -> String {
+    //         serde_json::to_string_pretty(&UserEvent::Template { template: self }).unwrap()
+    //     }
+}
+const RANGE_UNISANS: [f32; 6] = [17.85, 20.25, 22.0, 23.8, 26.0, 27.1];
+impl Thumbnail {
+    pub fn scale_for(&self, index: usize) -> f32 {
+        RANGE_UNISANS[index]
+    }
+
+    pub fn modify(&mut self) -> Vec<LineData> {
+        self.lines
+            .iter()
+            .filter(|l| l.include)
+            .map(|l| {
+                let font_size = (BASE_HEIGHT as f32 / 169.0) * self.scale_for(l.scale);
+                LineData {
+                    text: l.text.clone(),
+                    font_size,
+                    font_height: font_size * 0.9,
+                    word_gap: font_size * 0.05,
+                    italic: l.italic,
+                }
+            })
+            .collect()
+    }
     pub fn new(fonts: Option<Fonts<'static>>, typeface: Typeface) -> Self {
         Self {
             fonts,
             canvas: Canvas::new(BASE_WIDTH, BASE_HEIGHT, [0x12, 0x12, 0x12]),
+            templates: vec![
+                ("rhc".into(), "RHC-RHC-2025-NEW.psd".into()),
+                ("repot".into(), "RHC-DICECAR.psd".into()),
+                ("kcp".into(), "KCP-2026.psd".into()),
+            ],
             lines: Vec::new(),
             typeface,
             dirty: true,
@@ -376,6 +481,281 @@ pub struct ChatGPT {
     pub ready: bool,
     pub busy: Option<String>,
     pub next_id: u32,
-
     pub result: Option<Image>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Status {
+    Idle,
+    Processing,
+    Error,
+    Info,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgressStatus {
+    pub processing_status: Status,
+    pub status: String,
+    pub has_selection: bool,
+    pub raw_data: Value,
+}
+
+impl ProgressStatus {
+    pub fn new(processing_status: Status, status: impl Into<String>) -> Self {
+        Self {
+            processing_status,
+            status: status.into(),
+            has_selection: false,
+            raw_data: Value::Null,
+        }
+    }
+    pub fn get_status(&self) -> String {
+        self.status.to_string()
+    }
+    pub fn has_selection(&self) -> bool {
+        self.has_selection
+    }
+    pub fn is_processing(&self) -> bool {
+        match self.processing_status {
+            Status::Processing => true,
+            _ => false,
+        }
+    }
+}
+pub enum Cmd {
+    SendText(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawFilterItem {
+    Temp,
+    Tint,
+    Texture,
+    Clarity,
+    Sharpen,
+    SharpenRadius,
+    SharpenDetail,
+    NoiseReduction,
+    NoiseReductionDetail,
+}
+
+impl RawFilterItem {
+    pub fn to_str(&self) -> &'static str {
+        match self {
+            Self::Temp => "temp",
+            Self::Tint => "tint",
+            Self::Texture => "texture",
+            Self::Clarity => "clarity",
+            Self::Sharpen => "sharpen",
+            Self::SharpenRadius => "sharpen_radius",
+            Self::SharpenDetail => "sharpen_detail",
+            Self::NoiseReduction => "noise_reduction",
+            Self::NoiseReductionDetail => "noise_reduction_detail",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "temp" => Some(Self::Temp),
+            "tint" => Some(Self::Tint),
+            "texture" => Some(Self::Texture),
+            "clarity" => Some(Self::Clarity),
+            "sharpen" => Some(Self::Sharpen),
+            "sharpen_radius" => Some(Self::SharpenRadius),
+            "sharpen_detail" => Some(Self::SharpenDetail),
+            "noise_reduction" => Some(Self::NoiseReduction),
+            "noise_reduction_detail" => Some(Self::NoiseReductionDetail),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawfilterData {
+    pub clarity: i32,
+    pub noise_reduction: i32,
+    pub noise_reduction_detail: i32,
+    pub sharpen: i32,
+    pub sharpen_detail: i32,
+    pub sharpen_radius: i32,
+    pub temp: i32,
+    pub texture: i32,
+    pub tint: i32,
+}
+
+
+#[derive(Debug, Clone)]
+pub struct RawFilterItemData {
+    pub name: RawFilterItem,
+    pub min: f32,
+    pub max: f32,
+    pub value: f32,
+    pub step: f32,
+    pub show: bool,
+}
+
+pub struct RawFilter {
+    pub data: Vec<RawFilterItemData>,
+}
+impl Default for RawFilter {
+    fn default() -> Self {
+        Self {
+            data: vec![
+                RawFilterItemData {
+                    name: RawFilterItem::Temp,
+                    min: -100.0,
+                    max: 100.0,
+                    value: 0.0,
+                    step: 1.0,
+                    show: false,
+                },
+                RawFilterItemData {
+                    name: RawFilterItem::Tint,
+                    min: -100.0,
+                    max: 100.0,
+                    value: 0.0,
+                    step: 1.0,
+                    show: false,
+                },
+                RawFilterItemData {
+                    name: RawFilterItem::Texture,
+                    min: -100.0,
+                    max: 100.0,
+                    value: 0.0,
+                    step: 1.0,
+                    show: true,
+                },
+                RawFilterItemData {
+                    name: RawFilterItem::Clarity,
+                    min: -100.0,
+                    max: 100.0,
+                    value: 0.0,
+                    step: 1.0,
+                    show: true,
+                },
+
+                RawFilterItemData {
+                    name: RawFilterItem::Sharpen,
+                    min: 0.0,
+                    max: 150.0,
+                    value: 0.0,
+                    step: 1.0,
+                    show: true,
+                },
+                RawFilterItemData {
+                    name: RawFilterItem::SharpenRadius,
+                    min: 0.5,
+                    max: 3.0,
+                    value: 1.0,
+                    step: 0.1,
+                    show: true,
+                },
+                RawFilterItemData {
+                    name: RawFilterItem::SharpenDetail,
+                    min: 0.0,
+                    max: 100.0,
+                    value: 25.0,
+                    step: 1.0,
+                    show: false,
+                },
+                RawFilterItemData {
+                    name: RawFilterItem::NoiseReduction,
+                    min: 0.0,
+                    max: 100.0,
+                    value: 0.0,
+                    step: 1.0,
+                    show: true,
+                },
+                RawFilterItemData {
+                    name: RawFilterItem::NoiseReductionDetail,
+                    min: 0.0,
+                    max: 100.0,
+                    value: 50.0,
+                    step: 1.0,
+                    show: false,
+                },
+            ],
+        }
+    }
+}
+
+
+impl RawfilterData {
+    pub fn into_items(&self) -> Vec<RawFilterItemData> {
+        vec![
+            RawFilterItemData {
+                name: RawFilterItem::Temp,
+                min: -100.0,
+                max: 100.0,
+                value: self.temp as f32,
+                step: 1.0,
+                show: true,
+            },
+            RawFilterItemData {
+                name: RawFilterItem::Tint,
+                min: -100.0,
+                max: 100.0,
+                value: self.tint as f32,
+                step: 1.0,
+                show: true,
+            },
+            RawFilterItemData {
+                name: RawFilterItem::Texture,
+                min: -100.0,
+                max: 100.0,
+                value: self.texture as f32,
+                step: 1.0,
+                show: true,
+            },
+            RawFilterItemData {
+                name: RawFilterItem::Clarity,
+                min: -100.0,
+                max: 100.0,
+                value: self.clarity as f32,
+                step: 1.0,
+                show: true,
+            },
+
+            RawFilterItemData {
+                name: RawFilterItem::Sharpen,
+                min: 0.0,
+                max: 150.0,
+                value: self.sharpen as f32,
+                step: 1.0,
+                show: true,
+            },
+            RawFilterItemData {
+                name: RawFilterItem::SharpenRadius,
+                min: 0.5,
+                max: 3.0,
+                value: self.sharpen_radius as f32,
+                step: 0.1,
+                show: true,
+            },
+            RawFilterItemData {
+                name: RawFilterItem::SharpenDetail,
+                min: 0.0,
+                max: 100.0,
+                value: self.sharpen_detail as f32,
+                step: 1.0,
+                show: true,
+            },
+            RawFilterItemData {
+                name: RawFilterItem::NoiseReduction,
+                min: 0.0,
+                max: 100.0,
+                value: self.noise_reduction as f32,
+                step: 1.0,
+                show: true,
+            },
+            RawFilterItemData {
+                name: RawFilterItem::NoiseReductionDetail,
+                min: 0.0,
+                max: 100.0,
+                value: self.noise_reduction_detail as f32,
+                step: 1.0,
+                show: true,
+            },
+        ]
+    }
 }

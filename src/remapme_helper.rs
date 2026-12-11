@@ -1,11 +1,11 @@
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError };
 use serde_json::{Value, json};
 use std::{
     fs, thread,
     time::{Duration, Instant},
 };
+use crate::eui::data::Cmd;
 
-use crate::model::Cmd;
 
 enum UserAction {
     Batchplay(String),

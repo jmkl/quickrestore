@@ -1,8 +1,8 @@
+use crate::eui::data::Status::{Error, Idle, Processing};
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use compnode_mask::{Image as MaskImage, subject_onnx};
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
-use eframe::egui;
 use image::{ImageBuffer, Rgba};
 use rembg_core::{BirefNet, FaceDetector, Gfpgan, Gpen, Realesrgan, RemoveBg};
 use serde::Deserialize;
@@ -15,16 +15,11 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tungstenite::{Message, accept};
 
-pub enum UiContext<'a> {
-    Egui(&'a egui::Context),
-    None,
-}
-
 use crate::config::{
     BackgroundRemovalModel, Config, FaceRestoreModel, OperationOptions, SubjectModel,
 };
-use crate::model::{Cmd, ProgressStatus, Status};
-use crate::{eui, ps};
+use crate::eui::data::{Cmd, ProgressStatus, Status};
+use crate::ps;
 
 /// A connection is served by a single thread: it blocks in `read` for at most this
 /// long, then drains whatever the UI queued for Photoshop.
@@ -48,7 +43,7 @@ fn stop_if_aborted(status: &Sender<ProgressStatus>, cmd_tx: &Sender<Cmd>) -> boo
     if !aborted() {
         return false;
     }
-    set_status(status, ps!(Status::Error, "aborted"));
+    set_status(status, ps!(Error, "aborted"));
     // Let Photoshop drop its own "processing" state/lock.
     let _ = cmd_tx.try_send(Cmd::SendText(
         serde_json::json!({ "type": "abort" }).to_string(),
@@ -225,23 +220,20 @@ impl Server {
         cmd_rx: Receiver<Cmd>,
         model_root: String,
         status: Sender<ProgressStatus>,
-        ui: UiContext<'_>,
     ) {
         let listener = match TcpListener::bind("127.0.0.1:9001") {
             Ok(l) => l,
             Err(e) => {
-                set_status(&status, ps!(format!("Bind failed: {}", e)));
+                set_status(&status, ps!(Error, format!("Bind failed: {}", e)));
                 return;
             }
         };
-        set_status(&status, ps!("Listening on ws://localhost:9001"));
+        set_status(&status, ps!(Idle, "Listening on ws://localhost:9001"));
 
         loop {
             match listener.accept() {
-                Ok((stream, _)) => {
-                    Server::serve(&cmd_tx, &cmd_rx, &model_root, &status, &ui, stream)
-                }
-                Err(e) => set_status(&status, ps!(format!("Accept error: {}", e))),
+                Ok((stream, _)) => Server::serve(&cmd_tx, &cmd_rx, &model_root, &status, stream),
+                Err(e) => set_status(&status, ps!(Error, format!("Accept error: {}", e))),
             }
         }
     }
@@ -251,21 +243,20 @@ impl Server {
         cmd_rx: &Receiver<Cmd>,
         model_root: &str,
         status: &Sender<ProgressStatus>,
-        ui: &UiContext<'_>,
         stream: TcpStream,
     ) {
         if let Err(e) = stream.set_read_timeout(Some(READ_TIMEOUT)) {
-            set_status(status, ps!(format!("Socket setup failed: {}", e)));
+            set_status(status, ps!(Error, format!("Socket setup failed: {}", e)));
             return;
         }
         let mut ws = match accept(stream) {
             Ok(ws) => ws,
             Err(e) => {
-                set_status(status, ps!(format!("WS accept error: {}", e)));
+                set_status(status, ps!(Error, format!("WS accept error: {}", e)));
                 return;
             }
         };
-        set_status(status, ps!(Status::Idle, "PS connected"));
+        set_status(status, ps!(Idle, "PS connected"));
 
         loop {
             // Forward anything the UI queued for Photoshop.
@@ -273,7 +264,7 @@ impl Server {
                 match cmd_rx.try_recv() {
                     Ok(Cmd::SendText(text)) => {
                         if let Err(e) = ws.send(Message::text(text)) {
-                            set_status(status, ps!(format!("Send error: {}", e)));
+                            set_status(status, ps!(Error, format!("Send error: {}", e)));
                             return;
                         }
                     }
@@ -284,7 +275,7 @@ impl Server {
 
             match ws.read() {
                 Ok(Message::Text(text)) => {
-                    Server::handle_message(cmd_tx, model_root, &text, status, &ui);
+                    Server::handle_message(cmd_tx, model_root, &text, status);
                 }
                 Ok(Message::Close(_)) => break,
                 Ok(_) => {}
@@ -294,7 +285,7 @@ impl Server {
                 Err(_) => break,
             }
         }
-        set_status(status, ps!("PS disconnected"));
+        set_status(status, ps!(Idle, "PS disconnected"));
     }
 
     fn handle_message(
@@ -302,12 +293,11 @@ impl Server {
         model_root: &str,
         text: &str,
         status: &Sender<ProgressStatus>,
-        ui: &UiContext<'_>,
     ) {
         let v: Value = match serde_json::from_str(text) {
             Ok(v) => v,
             Err(_) => {
-                set_status(status, ps!(format!("raw: {}", text)));
+                set_status(status, ps!(Error, format!("raw: {}", text)));
                 return;
             }
         };
@@ -317,7 +307,7 @@ impl Server {
                     // A pipeline is still running. Tell Photoshop instead of
                     // starting a second one. Don't touch ABORTED here: the
                     // running pipeline has to see it at its next checkpoint.
-                    set_status(status, ps!(Status::Idle, "already processing"));
+                    set_status(status, ps!(Idle, "already processing"));
                     let _ = cmd_tx.try_send(Cmd::SendText(
                         serde_json::json!({ "type": "error", "message": "already processing" })
                             .to_string(),
@@ -328,13 +318,13 @@ impl Server {
                 // it and tell Photoshop to drop its pending state as well.
                 if ABORTED.swap(false, Ordering::SeqCst) {
                     BUSY.store(false, Ordering::SeqCst);
-                    set_status(status, ps!(Status::Error, "aborted"));
+                    set_status(status, ps!(Error, "aborted"));
                     let _ = cmd_tx.try_send(Cmd::SendText(
                         serde_json::json!({ "type": "abort" }).to_string(),
                     ));
                     return;
                 }
-                set_status(status, ps!(Status::Idle, "selection"));
+                set_status(status, ps!(Idle, "selection"));
                 let w = v.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                 let h = v.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                 let components = v.get("components").and_then(|x| x.as_u64()).unwrap_or(3) as u8;
@@ -369,7 +359,7 @@ impl Server {
             }
             Some("select_subject") => {
                 if BUSY.swap(true, Ordering::SeqCst) {
-                    set_status(status, ps!(Status::Processing, "already processing"));
+                    set_status(status, ps!(Processing, "already processing"));
                     let _ = cmd_tx.try_send(Cmd::SendText(
                         serde_json::json!({ "type": "error", "message": "already processing" })
                             .to_string(),
@@ -378,13 +368,13 @@ impl Server {
                 }
                 if ABORTED.swap(false, Ordering::SeqCst) {
                     BUSY.store(false, Ordering::SeqCst);
-                    set_status(status, ps!(Status::Error, "aborted"));
+                    set_status(status, ps!(Error, "aborted"));
                     let _ = cmd_tx.try_send(Cmd::SendText(
                         serde_json::json!({ "type": "abort" }).to_string(),
                     ));
                     return;
                 }
-                set_status(status, ps!(Status::Processing, "select subject"));
+                set_status(status, ps!(Processing, "select subject"));
                 let w = v.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                 let h = v.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                 let components = v.get("components").and_then(|x| x.as_u64()).unwrap_or(4) as u8;
@@ -417,7 +407,7 @@ impl Server {
             }
             Some("select_layer_subject") => {
                 if BUSY.swap(true, Ordering::SeqCst) {
-                    set_status(status, ps!(Status::Processing, "already processing"));
+                    set_status(status, ps!(Processing, "already processing"));
                     let _ = cmd_tx.try_send(Cmd::SendText(
                         serde_json::json!({ "type": "error", "message": "already processing" })
                             .to_string(),
@@ -426,13 +416,13 @@ impl Server {
                 }
                 if ABORTED.swap(false, Ordering::SeqCst) {
                     BUSY.store(false, Ordering::SeqCst);
-                    set_status(status, ps!(Status::Error, "aborted"));
+                    set_status(status, ps!(Error, "aborted"));
                     let _ = cmd_tx.try_send(Cmd::SendText(
                         serde_json::json!({ "type": "abort" }).to_string(),
                     ));
                     return;
                 }
-                set_status(status, ps!(Status::Processing, "select layer subject"));
+                set_status(status, ps!(Processing, "select layer subject"));
                 let w = v.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                 let h = v.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                 let components = v.get("components").and_then(|x| x.as_u64()).unwrap_or(4) as u8;
@@ -465,37 +455,30 @@ impl Server {
             }
             Some("selection_state") => {
                 let active = v.get("active").and_then(|x| x.as_bool()).unwrap_or(false);
-                set_status(status, ps!(Status::Idle, "selection change", active));
-                // let _ = selection.send(active);
-                // The winit loop sleeps while idle; without this the toolbar
-                // only redraws on the next mouse move (e.g. hovering the title).
-                match ui {
-                    UiContext::Egui(context) => {
-                        context.request_repaint();
-                    }
-                    UiContext::None => {}
-                }
+                let mut msg_status = ProgressStatus::new(Idle, "selection_change");
+                msg_status.has_selection = active;
+                set_status(status, msg_status);
             }
             Some("status") => {
                 let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or("");
-                set_status(status, ps!(Status::Idle, msg.to_string()));
+                set_status(status, ps!(Idle, msg.to_string()));
             }
             Some("error") => {
                 let msg = v
                     .get("message")
                     .and_then(|x| x.as_str())
                     .unwrap_or("unknown");
-                set_status(status, ps!(format!("PS error: {}", msg)));
+                set_status(status, ps!(Error, format!("PS error: {}", msg)));
             }
             Some("done") => {
-                set_status(status, ps!(Status::Idle, "DONE"));
+                set_status(status, ps!(Idle, "DONE"));
             }
 
             Some("connected") => {
-                set_status(status, ps!("photoshop:connected"));
+                set_status(status, ps!(Idle, "photoshop:connected"));
             }
             _ => {
-                set_status(status, ps!(format!("msg: {}", text)));
+                set_status(status, ps!(Info, text));
             }
         }
     }
@@ -512,7 +495,7 @@ impl Server {
         bytes: Vec<u8>,
         options: OperationOptions,
     ) {
-        set_status(&status, ps!(Status::Processing, "to rust"));
+        set_status(&status, ps!(Processing, "to rust"));
         if stop_if_aborted(&status, &cmd_tx) {
             return;
         }
@@ -552,7 +535,7 @@ impl Server {
 
         if options.upscale {
             if let Some(realesrgan) = &models.realesrgan {
-                set_status(&status, ps!(Status::Processing, "upscale"));
+                set_status(&status, ps!(Processing, "upscale"));
                 rgb = realesrgan.upscale(&rgb).unwrap_or_else(|_| rgb.clone());
                 if stop_if_aborted(&status, &cmd_tx) {
                     return;
@@ -560,7 +543,7 @@ impl Server {
             }
         }
 
-        set_status(&status, ps!(Status::Processing, "facerestore"));
+        set_status(&status, ps!(Processing, "facerestore"));
         let restored_rgb = {
             let faces = match &models.face {
                 Some(det) => det.detect(&rgb, 0.5, 0.4).unwrap_or_default(),
@@ -590,7 +573,7 @@ impl Server {
             return;
         }
 
-        set_status(&status, ps!(Status::Processing, "rembg"));
+        set_status(&status, ps!(Processing, "rembg"));
         let output_dir = Config::output_dir();
 
         let _counter = {
@@ -678,7 +661,7 @@ impl Server {
             rgba.as_raw(),
         );
 
-        set_status(&status, ps!(Status::Processing, "mask"));
+        set_status(&status, ps!(Processing, "mask"));
     }
 
     /// Runs select-subject ONNX inference on the provided image bytes and
@@ -695,7 +678,7 @@ impl Server {
         bytes: Vec<u8>,
         options: OperationOptions,
     ) {
-        set_status(&status, ps!(Status::Processing, "select subject"));
+        set_status(&status, ps!(Processing, "select subject"));
         if stop_if_aborted(&status, &cmd_tx) {
             return;
         }
@@ -721,10 +704,7 @@ impl Server {
             Some(image::DynamicImage::ImageRgb8(rgb))
         };
         let Some(dynamic) = dynamic else {
-            set_status(
-                &status,
-                ps!(Status::Error, "failed to decode subject image"),
-            );
+            set_status(&status, ps!(Error, "failed to decode subject image"));
             return;
         };
         if stop_if_aborted(&status, &cmd_tx) {
@@ -738,7 +718,7 @@ impl Server {
             return;
         }
         let Some(worker) = &models.subject_worker else {
-            set_status(&status, ps!(Status::Error, "subject model not loaded"));
+            set_status(&status, ps!(Error, "subject model not loaded"));
             return;
         };
         if stop_if_aborted(&status, &cmd_tx) {
@@ -752,12 +732,12 @@ impl Server {
             dynamic.to_rgba8().as_raw().to_vec(),
         );
         let Some(mask_image) = mask_image else {
-            set_status(&status, ps!(Status::Error, "failed to build mask image"));
+            set_status(&status, ps!(Error, "failed to build mask image"));
             return;
         };
         let preset = options.subject_model.preset();
         let Some(data) = subject_onnx::preprocess(&mask_image, preset) else {
-            set_status(&status, ps!(Status::Error, "subject preprocess failed"));
+            set_status(&status, ps!(Error, "subject preprocess failed"));
             return;
         };
         let size = preset.size();
@@ -767,7 +747,7 @@ impl Server {
 
         let job = subject_onnx::Job { data, size };
         if !worker.submit(job) {
-            set_status(&status, ps!(Status::Error, "subject worker closed"));
+            set_status(&status, ps!(Error, "subject worker closed"));
             return;
         }
         if stop_if_aborted(&status, &cmd_tx) {
@@ -777,7 +757,7 @@ impl Server {
         // Wait for inference result (blocking on the pipeline thread).
         let result = worker.rx.recv_timeout(Duration::from_secs(120));
         let Ok(Ok((prob, _out_size))) = result else {
-            set_status(&status, ps!(Status::Error, "subject inference failed"));
+            set_status(&status, ps!(Error, "subject inference failed"));
             return;
         };
         if stop_if_aborted(&status, &cmd_tx) {
@@ -801,7 +781,7 @@ impl Server {
         );
         drop(mask_small);
 
-        set_status(&status, ps!(Status::Processing, "subject mask"));
+        set_status(&status, ps!(Processing, "subject mask"));
 
         Server::send_layer_mask(
             &cmd_tx,
@@ -830,7 +810,7 @@ impl Server {
         bytes: Vec<u8>,
         options: OperationOptions,
     ) {
-        set_status(&status, ps!(Status::Processing, "select layer subject"));
+        set_status(&status, ps!(Processing, "select layer subject"));
         if stop_if_aborted(&status, &cmd_tx) {
             return;
         }
@@ -856,7 +836,7 @@ impl Server {
             Some(image::DynamicImage::ImageRgb8(rgb))
         };
         let Some(dynamic) = dynamic else {
-            set_status(&status, ps!(Status::Error, "failed to decode layer image"));
+            set_status(&status, ps!(Error, "failed to decode layer image"));
             return;
         };
         if stop_if_aborted(&status, &cmd_tx) {
@@ -870,7 +850,7 @@ impl Server {
             return;
         }
         let Some(worker) = &models.subject_worker else {
-            set_status(&status, ps!(Status::Error, "subject model not loaded"));
+            set_status(&status, ps!(Error, "subject model not loaded"));
             return;
         };
         if stop_if_aborted(&status, &cmd_tx) {
@@ -884,12 +864,12 @@ impl Server {
             dynamic.to_rgba8().as_raw().to_vec(),
         );
         let Some(mask_image) = mask_image else {
-            set_status(&status, ps!(Status::Error, "failed to build mask image"));
+            set_status(&status, ps!(Error, "failed to build mask image"));
             return;
         };
         let preset = options.subject_model.preset();
         let Some(data) = subject_onnx::preprocess(&mask_image, preset) else {
-            set_status(&status, ps!(Status::Error, "subject preprocess failed"));
+            set_status(&status, ps!(Error, "subject preprocess failed"));
             return;
         };
         let size = preset.size();
@@ -899,7 +879,7 @@ impl Server {
 
         let job = subject_onnx::Job { data, size };
         if !worker.submit(job) {
-            set_status(&status, ps!(Status::Error, "subject worker closed"));
+            set_status(&status, ps!(Error, "subject worker closed"));
             return;
         }
         if stop_if_aborted(&status, &cmd_tx) {
@@ -909,7 +889,7 @@ impl Server {
         // Wait for inference result (blocking on the pipeline thread).
         let result = worker.rx.recv_timeout(Duration::from_secs(120));
         let Ok(Ok((prob, _out_size))) = result else {
-            set_status(&status, ps!(Status::Error, "subject inference failed"));
+            set_status(&status, ps!(Error, "subject inference failed"));
             return;
         };
         if stop_if_aborted(&status, &cmd_tx) {
@@ -933,7 +913,7 @@ impl Server {
         );
         drop(mask_small);
 
-        set_status(&status, ps!(Status::Processing, "layer subject mask"));
+        set_status(&status, ps!(Processing, "layer subject mask"));
 
         Server::send_layer_mask(
             &cmd_tx,

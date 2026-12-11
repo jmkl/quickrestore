@@ -1,28 +1,50 @@
 use crate::canvas::{Fonts, TemplateLine, Typeface};
 use crate::eui::bridge;
-use crate::eui::{custom_widget, data::*};
-use crate::model::{
+use crate::eui::cp::ColorPickerExt;
+use crate::eui::data::{
     Cmd, ProgressStatus,
     Status::{self, Idle, Processing},
+};
+use crate::eui::{
+    custom_widget::{self, Direction},
+    data::*,
 };
 use ab_glyph::FontRef;
 use compnode_textures::TexturesDatabase;
 use crossbeam_channel::{Receiver, Sender};
 use gui::core::ImageFit;
 use gui::prelude::*;
-use gui::widgets::{self as w, TextField, theme as t};
+use gui::widgets::{self as w, Float, Pips, TextField, theme as t};
 
 macro_rules! ic_btn {
     ($self:ident,$ic:ident,$msg:expr) => {
-        $self.ic_btn($self.icon.$ic.clone()).on_click($msg)
+        $self
+            .ic_btn($self.icon.$ic.clone(), Direction::LtR, 0.)
+            .on_click($msg)
+    };
+    ($self:ident,$ic:ident,$msg:expr,$dir:ident) => {
+        $self
+            .ic_btn($self.icon.$ic.clone(), Direction::$dir, 0.)
+            .on_click($msg)
+    };
+    ($self:ident,$ic:ident,$msg:expr,$dir:ident,$delay:expr) => {
+        $self
+            .ic_btn($self.icon.$ic.clone(), Direction::$dir, $delay)
+            .on_click($msg)
     };
 }
 
 #[macro_export]
 macro_rules! send_to_ps {
-    ($self:expr,$type:expr) => {
+
+    ($self:expr,$type:literal) => {
       if let Err(e) = $self.cmd_tx.send(Cmd::SendText(json!({"type":$type,"value":true}).to_string())){
         $self.statusbar_text = format!("Error {} cause {}",$type, e);
+      }
+    };
+    ($self:expr,$value:expr) => {
+      if let Err(e) = $self.cmd_tx.send(Cmd::SendText($value.to_string())){
+        $self.statusbar_text = format!("Error {} cause {}",$value, e);
       }
     };
 }
@@ -44,6 +66,10 @@ pub struct AppPanel {
     pub(crate) cmd_tx: Sender<Cmd>,
     pub(crate) expand_button: bool,
     pub(crate) ps_status: ProgressStatus,
+    pub(crate) rawfilter: RawFilter,
+    pub(crate) color_ranges: RangeValue,
+    pub(crate) colors: [Color; 3],
+    pub(crate) color_dialog: bool,
 }
 impl AppPanel {
     pub fn new(
@@ -86,6 +112,10 @@ impl AppPanel {
             cmd_tx,
             statusbar_text: String::new(),
             ps_status: ProgressStatus::new(Status::Idle, "Init..."),
+            rawfilter: RawFilter::default(),
+            color_ranges: RangeValue::pair(12.0, 58.0),
+            colors: [rgb(0xFFdd00), rgb(0xFFFFFF), rgb(0xFF00FF)],
+            color_dialog: false,
         }
     }
     fn poll_all(status_rx: Receiver<ProgressStatus>, remapme_tx: Sender<bool>) {
@@ -144,14 +174,16 @@ impl AppPanel {
             ic_triangle_alert: ico!("triangle-alert"),
             ic_chevron_left: ico!("chevron-left"),
             ic_sun: ico!("sun"),
+            ic_sliders_horizontal: ico!("sliders-horizontal"),
         }
     }
     fn statusbar(&self) -> Element<AM> {
         let s = &self.statusbar_text;
         let color = match self.ps_status.processing_status {
             Idle => Tone::Success,
-            Processing => Tone::Info,
+            Processing => Tone::Warning,
             Status::Error => Tone::Error,
+            Status::Info => Tone::Info,
         };
         div().w_full().p((2., 1.)).child(
             w::badge(if s.chars().count() > 68 {
@@ -210,7 +242,7 @@ impl AppPanel {
                         .rounded(t::radius_field()),
                     None => div().w_px(62.0).h_px(76.0).bg(t::surface_hi()),
                 })
-                .on_click_with(move || ATM(TM::TextureGo(i)))
+                .on_click_with(move || ATM(TM::TextureEnter(i)))
         })
         .name("grid")
         .w_full()
@@ -218,7 +250,7 @@ impl AppPanel {
         .flex_1()
         .active_cell(active)
         .on_cell_active(|i| ATM(TM::TextureActive(i)))
-        .on_cell_activate(|i| ATM(TM::TextureGo(i)))
+        .on_cell_activate(|i| ATM(TM::TextureEnter(i)))
         .cell_gap(1.0, 1.0)
         .cell_stretch(true);
         div()
@@ -270,7 +302,7 @@ impl AppPanel {
                         .rounded(t::radius_field()),
                     None => div().w_px(68.0).h_px(68.0).bg(t::surface_hi()), // unreadable thumbnail
                 })
-                .on_click_with(move || AT(SM::SmartObjectGo(i)))
+                .on_click_with(move || AT(SM::SmartObjectEnter(i)))
         })
         .name("grid")
         .w_full()
@@ -278,7 +310,7 @@ impl AppPanel {
         .flex_1()
         .active_cell(active)
         .on_cell_active(|i| AT(SM::SmartObjectActive(i)))
-        .on_cell_activate(|i| AT(SM::SmartObjectGo(i)))
+        .on_cell_activate(|i| AT(SM::SmartObjectEnter(i)))
         .cell_gap(1.0, 1.0)
         .cell_stretch(true);
         div()
@@ -291,18 +323,25 @@ impl AppPanel {
             .child(vgrid)
     }
     fn thumbnail_panel(&self, cx: &ViewCx) -> Element<AM> {
-        let parent = div()
-            .flex_col()
-            .gap(3.0)
-            .w_full()
-            .h_full()
-            .justify_between()
-            .items_center()
-            .child(
-                w::text_area(&self.thumbnail_template, |hv| AM::ThumbnailTemplate(hv))
-                    .width(cx.width - 50.)
-                    .into_element(),
-            );
+        let parent =
+            div()
+                .flex_col()
+                .gap(3.0)
+                .w_full()
+                .h_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    w::text_area(&self.thumbnail_template, |hv| AM::ThumbnailTemplate(hv))
+                        .width(cx.width - 50.)
+                        .into_element(),
+                )
+                .child(div().flex_row().justify_center().gap(1.).children(
+                    self.thumbnail.templates.iter().map(|(k, v)| {
+                        button(k, AM::CreateTemplate(v.to_string())).tone(Tone::Info)
+                    }),
+                ))
+                .child(div().w_full().flex_1().bg(t::bg()));
 
         match &self.canvas_image {
             Some(img) => parent.w_full().child(
@@ -329,6 +368,7 @@ impl AppPanel {
                     &self.icon.ic_sparkles,
                     &self.icon.ic_scan,
                     &self.icon.ic_settings,
+                    &self.icon.ic_sliders_horizontal,
                 ],
                 self.tab,
                 AM::Tab,
@@ -337,8 +377,80 @@ impl AppPanel {
                 0 => self.thumbnail_panel(cx),
                 1 => self.smartobject_panel(cx),
                 2 => self.texture_panel(cx),
-                _ => self.settings(cx),
+                3 => self.settings(cx),
+                _ => self.rawfilter_panel(cx),
             })
+    }
+    fn rawfilter_panel(&self, cx: &ViewCx) -> Element<AM> {
+        let mut rawfilter_bar = div().w_full().flex_col();
+        for (i, n) in self.rawfilter.data.iter().enumerate() {
+            if n.show {
+                let name = n.name;
+                rawfilter_bar = rawfilter_bar
+                    .child(
+                        div()
+                            .flex_row()
+                            .w_full()
+                            .justify_between()
+                            .child(w::label(name.to_str()))
+                            .child(w::label(n.value.to_string())),
+                    )
+                    .child(
+                        w::slider(n.value.clone(), move |pos| AppMessage::RawFilter(name, pos))
+                            .step(n.step)
+                            .range(n.min, n.max),
+                    );
+            }
+        }
+        let color_bar = div()
+            .w_full()
+            .flex_col()
+            .gap(2.)
+            .child(
+                range_slider(&self.color_ranges, |v| AppMessage::ColorSlider(v))
+                    .stops(vec![0.0, 12.0, 30.0, 58.0, 100.0])
+                    .step(5.)
+                    .pips(Pips::StopLabels)
+                    .float(Float::Always)
+                    .left_color(self.colors[0])
+                    .center_color(self.colors[1])
+                    .right_color(self.colors[2])
+                    .handle_color(rgb(0xf59e0b)),
+            )
+            .child(div().flex_row().w_full().justify_center().children(
+                self.colors.iter().enumerate().map(|(i, c)| {
+                    div()
+                        .w_px(80.)
+                        .h_px(20.)
+                        .bg(*c)
+                        .on_click(AppMessage::ColorDialog(true))
+                }),
+            ))
+            .overlay_if(self.color_dialog, || {
+                Overlay::new(
+                    crate::eui::cp::color_picker(&self.colors, AppMessage::Colors, || {
+                        AppMessage::ColorDialog(false)
+                    })
+                    .width(180.)
+                    .palette([
+                        rgb(0xFFFF00),
+                        rgb(0xFFac00),
+                        rgb(0x00FF00),
+                        rgb(0xb80707),
+                        rgb(0x0000FF),
+                        rgb(0xFFFFFF),
+                    ]),
+                    Placement::Center,
+                )
+                .modal()
+            });
+        div()
+            .w_full()
+            .flex_col()
+            .flex_1()
+            .gap(2.)
+            .child(w::card("Raw Filter", rawfilter_bar))
+            .child(w::card("Color", color_bar))
     }
     fn settings(&self, cx: &ViewCx) -> Element<AM> {
         //Model Folder
@@ -619,39 +731,59 @@ impl App for AppPanel {
             .h_full()
             .w_full()
             .flex_col()
+            .rounded(2.)
+            .border(1.)
+            .border_color(t::border_hi())
+            .bg(t::bg())
             .child(div().window_drag().w_full().child(if self.add_prompt {
                 div().w_full().child(
                     w::text_input(&self.prompt_input, AM::TagInput)
+                        .enter(Animation::slide_in(0., -40., 300.))
+                        .enter(Animation::slide_in(0., -40., 300.))
                         .autofocus(true)
                         .on_submit(AM::SendPrompt),
                 )
             } else {
-                let side = if self.expand_button {
-                    div().name("setting").children([
-                        ic_btn!(self, ic_rotate_cw, AM::Reload),
-                        ic_btn!(self, ic_triangle_alert, AM::Abort),
-                        ic_btn!(self, ic_settings, AM::ToggleSettings),
-                        ic_btn!(self, ic_sun, AM::ToggleChatGPT),
-                        ic_btn!(self, ic_square, AM::ToggleWindowSize),
-                    ])
+                let mut side = div()
+                    .name("setting")
+                    .animate_layout(450.0)
+                    .ease(Easing::spring(0.3))
+                    .on_mouse_enter(AM::Expand(true))
+                    .on_mouse_leave(AM::Expand(false));
+
+                if self.expand_button {
+                    side = side.children([
+                        ic_btn!(self, ic_rotate_cw, AM::Reload, RtL, 80.),
+                        ic_btn!(self, ic_triangle_alert, AM::Abort, RtL, 60.),
+                        ic_btn!(self, ic_settings, AM::ToggleSettings, RtL, 40.),
+                        ic_btn!(self, ic_square, AM::ToggleWindowSize, RtL),
+                    ]);
                 } else {
-                    div()
-                };
-                div()
-                    .w_full()
-                    .px(2.)
-                    .child(ic_btn!(self, ic_scan, AM::FaceRestore))
-                    .child(ic_btn!(self, ic_brush_cleaning, AM::SelectSubject))
-                    .child(ic_btn!(self, ic_palette, AM::MaskLayer))
-                    .child(ic_btn!(self, ic_layers, AM::CopyLayer))
-                    .child(ic_btn!(self, ic_sparkles, AM::AddPrompt))
-                    .child(div().flex_1())
-                    .child(side)
-                    .child(ic_btn!(
+                    side = side.child(ic_btn!(
                         self,
                         ic_chevron_left,
                         AM::Expand(!self.expand_button)
-                    ))
+                    ));
+                }
+
+                div()
+                    .w_full()
+                    .px(2.)
+                    .layout_transition(200.0)
+                    .child(if self.ps_status.has_selection() {
+                        ic_btn!(self, ic_scan, AM::FaceRestore)
+                    } else {
+                        div()
+                    })
+                    .child(
+                        ic_btn!(self, ic_brush_cleaning, AM::SelectSubject, LtR)
+                            .id("selectsubject"),
+                    )
+                    .child(ic_btn!(self, ic_palette, AM::MaskLayer, LtR, 10.).id("masklayer"))
+                    .child(ic_btn!(self, ic_layers, AM::CopyLayer, LtR, 20.).id("copylayer"))
+                    .child(ic_btn!(self, ic_sparkles, AM::AddPrompt, LtR, 30.).id("addprompt"))
+                    .child(div().flex_1())
+                    .child(side)
                     .pr(1.)
                     .child(ic_btn!(self, ic_x, AM::Close).hover_of("close", |c| c.bg(t::accent())))
             }))
