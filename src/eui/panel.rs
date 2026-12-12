@@ -1,4 +1,5 @@
 use crate::canvas::{Fonts, TemplateLine, Typeface};
+use crate::config::{BackgroundRemovalModel, Config, FaceRestoreModel, SubjectModel};
 use crate::eui::bridge;
 use crate::eui::cp::ColorPickerExt;
 use crate::eui::data::{
@@ -49,6 +50,48 @@ macro_rules! send_to_ps {
     };
 }
 
+/// Trims a prompt to at most two wrapped lines, appending `...` when the
+/// remaining text does not fit. Falls back to a character budget if no text
+/// measurer is available.
+fn truncate_two_lines(text: &str, max_width: f32) -> String {
+    let size = t::body_size(&WidgetCx::root());
+    let measured = gui::core::with_text_measure(|m| m.layout(text, size, Some(max_width)));
+    if let Some(layout) = measured {
+        if layout.lines.len() > 2 {
+            let mut lines: Vec<String> = layout.lines[..2].to_vec();
+            loop {
+                let mut out = lines.join("\n").trim_end().to_owned();
+                out.push_str("...");
+                // Make sure the ellipsis itself does not spill onto a third line.
+                let fits = gui::core::with_text_measure(|m| {
+                    m.layout(&out, size, Some(max_width)).lines.len() <= 2
+                })
+                .unwrap_or(true);
+                if fits {
+                    return out;
+                }
+                let Some(last) = lines.last_mut() else {
+                    return out;
+                };
+                if last.pop().is_none() {
+                    return out;
+                }
+            }
+        }
+        return text.to_owned();
+    }
+
+    const FALLBACK_CHARS: usize = 70;
+    if text.chars().count() > FALLBACK_CHARS {
+        let mut out: String = text.chars().take(FALLBACK_CHARS).collect();
+        out = out.trim_end().to_owned();
+        out.push_str("...");
+        out
+    } else {
+        text.to_owned()
+    }
+}
+
 pub struct AppPanel {
     pub(crate) show_webpanel: bool,
     pub(crate) icon: Icons,
@@ -70,12 +113,18 @@ pub struct AppPanel {
     pub(crate) color_ranges: RangeValue,
     pub(crate) colors: [Color; 3],
     pub(crate) color_dialog: bool,
+    pub(crate) config: Config,
+    /// Feedback under the model-folder field: (message, is_error).
+    pub(crate) model_note: Option<(String, bool)>,
+    pub(crate) prompt_selected: Option<usize>,
+    pub(crate) open_accordion:[bool;3]
 }
 impl AppPanel {
     pub fn new(
         status_rx: Receiver<ProgressStatus>,
         remapme_tx: Sender<bool>,
         cmd_tx: Sender<Cmd>,
+        config: Config,
     ) -> Self {
         let fonts = Self::load_fonts().ok();
         let mut thumbnail = Thumbnail::new(fonts, Typeface::UniSans);
@@ -94,6 +143,8 @@ impl AppPanel {
             },
         ];
         let db = TexturesDatabase::new(DB_PATH, SMARTOBJECT_PATH, TEXTURE_PATH).ok();
+        let mut setting_field = SettingsField::default();
+        setting_field.model_path.textfield = TextField::new(config.model_root());
         Self::poll_all(status_rx, remapme_tx);
         Self {
             show_webpanel: false,
@@ -102,7 +153,7 @@ impl AppPanel {
             thumbnail_template: TextField::new(""),
             add_prompt: false,
             win_size: (300., 600.),
-            setting_field: SettingsField::default(),
+            setting_field,
             tab: 0,
             canvas_image: None,
             thumbnail,
@@ -116,6 +167,10 @@ impl AppPanel {
             color_ranges: RangeValue::pair(12.0, 58.0),
             colors: [rgb(0xFFdd00), rgb(0xFFFFFF), rgb(0xFF00FF)],
             color_dialog: false,
+            config,
+            model_note: None,
+            prompt_selected: None,
+            open_accordion:[false;3]
         }
     }
     fn poll_all(status_rx: Receiver<ProgressStatus>, remapme_tx: Sender<bool>) {
@@ -377,7 +432,7 @@ impl AppPanel {
                 0 => self.thumbnail_panel(cx),
                 1 => self.smartobject_panel(cx),
                 2 => self.texture_panel(cx),
-                3 => self.settings(cx),
+                3 => self.settings_panel(cx),
                 _ => self.rawfilter_panel(cx),
             })
     }
@@ -452,9 +507,8 @@ impl AppPanel {
             .child(w::card("Raw Filter", rawfilter_bar))
             .child(w::card("Color", color_bar))
     }
-    fn settings(&self, cx: &ViewCx) -> Element<AM> {
-        //Model Folder
-        // Where the onnx model live
+    fn settings_panel(&self, cx: &ViewCx) -> Element<AM> {
+        // Model folder and pipeline settings are persisted in `config.json`.
         let item_caption = |t, c| {
             div().flex_col().child(w::label(t).into_element()).child(
                 w::label(c)
@@ -472,115 +526,246 @@ impl AppPanel {
                 .flex_row()
                 .items_center()
                 .child(caption.flex_1().w_frac(0.4))
-                .child(content.items_end())
+                .child(content)
         };
+
+        let face = self.config.load().face_restore();
+        let face_idx = FaceRestoreModel::ALL
+            .iter()
+            .position(|m| *m == face)
+            .unwrap_or(0);
+        let background = self.config.load().background_removal();
+        let background_idx = BackgroundRemovalModel::ALL
+            .iter()
+            .position(|m| *m == background)
+            .unwrap_or(0);
+        let subject = self.config.load().subject_model();
+        let subject_idx = SubjectModel::ALL
+            .iter()
+            .position(|m| *m == subject)
+            .unwrap_or(0);
+        let prompts = self.config.load().get().clone();
+
         let fr = &self.setting_field.face_restore;
         let br = &self.setting_field.bg_removal;
         let ss = &self.setting_field.select_subject_model;
+        // Two wrapped lines fit in the prompt row next to its remove button.
+        let prompt_width = (cx.width - 100.0).max(80.0);
 
         div()
             .w_full()
             .flex_col()
-            .overflow_y_scroll()
+            .flex_1()
             .gap(2.)
+            .overflow_y_scroll()
             .child(
-                w::card(
+                w::accordion(
                     "Model",
+                    self.open_accordion[0],
                     div()
                         .w_full()
                         .flex_col()
                         .gap(1.)
+                        .child(item_caption(
+                            "ONNX Model",
+                            "Model folder for face restore, background removal and select subject",
+                        ))
+                        .overflow_y_scroll()
                         .child(
                             div()
                                 .w_full()
-                                .flex_col()
-                                .gap(1.)
-                                .child(item_caption(
-                                    "ONNX Model",
-                                    "Model folder for facerestore/bgremoval/selectsubject",
-                                ))
+                                .flex_row()
+                                .items_center()
+                                .gap(2.)
                                 .child(
-                                    w::text_input(&self.setting_field.prompts.textfield, |tf| {
+                                    w::text_input(&self.setting_field.model_path.textfield, |tf| {
                                         MS(US::ModelPath(ModelPathMessage::Update(tf)))
                                     })
-                                    .width(cx.width - 50.)
+                                    .width(cx.width - 105.)
+                                    .placeholder("E:\\path\\to\\models")
+                                    .on_submit(MS(US::ModelPath(ModelPathMessage::Save)))
                                     .into_element(),
+                                )
+                                .child(
+                                    button("Save", MS(US::ModelPath(ModelPathMessage::Save)))
+                                        .tone(Tone::Primary),
                                 ),
                         )
-                        .child(item(
-                            item_caption("Upscale", "upscale with real esregan"),
-                            w::toggle("", self.setting_field.upscale, |value| {
-                                MS(US::Upscale(value))
-                            })
-                            .into_element(),
-                        ))
-                        .child(item(
-                            item_caption("Upscale", "upscale with real esregan"),
-                            div().flex_row().gap(3.0).items_center().child(
-                                w::select(&fr.items)
-                                    .open(fr.select_open)
-                                    .selected(fr.selected)
-                                    .on_toggle(MS(US::FaceRestore(FaceRestoreMessage::Toggle)))
-                                    .width(35.)
-                                    .on_pick(|pos| {
-                                        MS(US::FaceRestore(FaceRestoreMessage::Select(pos)))
-                                    })
-                                    .into_element(), // END
-                            ),
-                        ))
-                        .child(item(
-                            item_caption(
-                                "Background Removal",
-                                "Cut the fuckin subject out it's soul",
-                            ),
-                            div().flex_row().gap(3.0).items_center().child(
-                                w::select(&br.items)
-                                    .open(br.select_open)
-                                    .selected(br.selected)
-                                    .width(35.)
-                                    .on_toggle(MS(US::BGRemoval(BGRemovalMessage::Toggle)))
-                                    .on_pick(|pos| MS(US::BGRemoval(BGRemovalMessage::Select(pos))))
-                                    .into_element(),
-                            ),
-                        ))
-                        .child(item(
-                            item_caption("Select Subject", "select subject model"),
-                            div().flex_row().gap(3.0).items_center().child(
-                                w::select(&ss.items)
-                                    .open(ss.select_open)
-                                    .selected(ss.selected)
-                                    .width(35.)
-                                    .on_toggle(MS(US::SelectSubjectModel(
-                                        SelectSubjectModelMessage::Toggle,
-                                    )))
-                                    .on_pick(|pos| {
-                                        MS(US::SelectSubjectModel(
-                                            SelectSubjectModelMessage::Select(pos),
-                                        ))
-                                    })
-                                    .into_element(),
-                            ),
-                        )),
+                        .children(self.model_note.as_ref().map(|(note, is_error)| {
+                            w::muted(note.clone())
+                                .text_size(8.)
+                                .italic()
+                                .text_color(if *is_error { t::danger() } else { t::success() })
+                        })),AppMessage::OpenAccordion(0)
                 )
                 .into_element(),
             )
             .child(
-                w::card(
-                    "Prompts",
-                    div().child(
-                        div().w_full().flex_col().child(
-                            div().flex_row().gap(3.0).items_center().child(
-                                w::text_area(&self.setting_field.prompts.textfield, |tf| {
-                                    MS(US::Prompts(PromptsMessage::Update(tf)))
-                                })
-                                .width(cx.width - 50.)
+                w::accordion(
+                    "Pipeline",
+                    self.open_accordion[1],
+                    div()
+                        .w_full()
+                        .flex_col()
+                        .gap(1.)
+                        .overflow_y_scroll()
+                        .child(item(
+                            item_caption("Face restore", "Restore detected faces"),
+                            w::select(FaceRestoreModel::ALL.iter().map(|m| m.label()))
+                                .open(fr.select_open)
+                                .selected(face_idx)
+                                .on_toggle(MS(US::FaceRestore(FaceRestoreMessage::Toggle)))
+                                .width(35.)
+                                .on_pick(|pos| MS(US::FaceRestore(FaceRestoreMessage::Select(pos))))
                                 .into_element(),
-                            ),
-                        ),
-                    ),
+                        ))
+                        .child(w::separator())
+                        .child(item(
+                            item_caption("Upscale", "RealESRGAN 2×"),
+                            w::toggle("", self.config.load().upscale(), |value| {
+                                MS(US::Upscale(value))
+                            })
+                            .into_element(),
+                        ))
+                        .child(w::separator())
+                        .child(item(
+                            item_caption("Background Removal", "Cut the subject out"),
+                            w::select(BackgroundRemovalModel::ALL.iter().map(|m| m.label()))
+                                .open(br.select_open)
+                                .selected(background_idx)
+                                .width(35.)
+                                .on_toggle(MS(US::BGRemoval(BGRemovalMessage::Toggle)))
+                                .on_pick(|pos| MS(US::BGRemoval(BGRemovalMessage::Select(pos))))
+                                .into_element(),
+                        ))
+                        .child(w::separator())
+                        .child(item(
+                            item_caption("Select Subject", "ONNX salient-object model"),
+                            w::select(SubjectModel::ALL.iter().map(|m| m.label()))
+                                .open(ss.select_open)
+                                .selected(subject_idx)
+                                .width(35.)
+                                .on_toggle(MS(US::SelectSubjectModel(
+                                    SelectSubjectModelMessage::Toggle,
+                                )))
+                                .on_pick(|pos| {
+                                    MS(US::SelectSubjectModel(SelectSubjectModelMessage::Select(
+                                        pos,
+                                    )))
+                                })
+                                .into_element(),
+                        )),AppMessage::OpenAccordion(1)
                 )
                 .into_element(),
             )
+            .child(
+                w::accordion(
+                    "Prompts",
+                    self.open_accordion[2],
+                    div()
+                        .w_full()
+                        .flex_col()
+                        .gap(2.)
+                        .overflow_y_scroll()
+                        .child(
+                            w::text_area(&self.setting_field.prompts.textfield, |tf| {
+                                MS(US::Prompts(PromptsMessage::Update(tf)))
+                            })
+                            .width(cx.width - 50.)
+                            .rows(3)
+                            .placeholder("Write a prompt to reuse…")
+                            .into_element(),
+                        )
+
+                        .child(
+
+                            div().w_full().flex_row().justify_end().child(
+                                button("Add prompt", MS(US::Prompts(PromptsMessage::Add)))
+                                    .tone(Tone::Primary)
+                                    .disabled(
+                                        self.setting_field
+                                            .prompts
+                                            .textfield
+                                            .text()
+                                            .trim()
+                                            .is_empty(),
+                                    ),
+                            ),
+                        )
+                        .child(if prompts.is_empty() {
+                            w::muted("No saved prompts yet.").italic().into_element()
+                        } else {
+                            div().overflow_y_scroll().w_full().flex_col().gap(1.).max_h(120.).children(
+                                prompts.iter().enumerate().map(|(i, prompt)| {
+                                    let selected = self.prompt_selected == Some(i);
+                                    let prompt = truncate_two_lines(prompt, prompt_width);
+                                    div()
+                                        .id(i)
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(1.)
+                                        .py(1.)
+                                        .px(2.)
+                                        .rounded(t::radius_field())
+                                        .bg(if selected {
+                                            t::accent().with_alpha(0.28)
+                                        } else {
+                                            t::surface_hi()
+                                        })
+                                        .border(if selected { 1.0 } else { 0.0 })
+                                        .border_color(t::accent())
+                                        .hover(|s| s.bg(t::surface_hover()))
+                                        .cursor(gui::CursorIcon::Pointer)
+                                        .child(w::label(prompt).flex_1())
+                                        .child(
+                                            icon_button(
+                                                self.icon.ic_x.clone(),
+                                                MS(US::Prompts(PromptsMessage::Remove(i))),
+                                            )
+                                            .tone(Tone::Error),
+                                        )
+                                        .on_click(MS(US::Prompts(PromptsMessage::Select(i))))
+                                }),
+                            )
+                        }),
+                    AppMessage::OpenAccordion(2))
+                .into_element(),
+            )
+    }
+    /// Persists the model folder typed in settings. Rejects paths that are
+    /// not an existing directory so a typo cannot break the next launch.
+    pub(crate) fn apply_model_root(&mut self) {
+        let root = self
+            .setting_field
+            .model_path
+            .textfield
+            .text()
+            .trim()
+            .to_owned();
+        if root.is_empty() {
+            self.model_note = Some(("Enter a folder path".to_owned(), true));
+            return;
+        }
+        if !std::path::Path::new(&root).is_dir() {
+            self.model_note = Some((format!("Not a folder: {root}"), true));
+            return;
+        }
+        self.setting_field
+            .model_path
+            .textfield
+            .set_text(root.clone());
+        let unchanged = root == self.config.model_root();
+        self.config.set_model_root(root);
+        self.model_note = Some((
+            if unchanged {
+                "Already using this folder".to_owned()
+            } else {
+                "Saved — restart QuickRestore to apply".to_owned()
+            },
+            false,
+        ));
     }
     pub(crate) fn render_preview(&mut self) {
         self.thumbnail.update().then(|| {
@@ -697,6 +882,7 @@ impl App for AppPanel {
                             div()
                                 .id("setting-panel")
                                 .w_full()
+                                .h_full()
                                 .flex_col()
                                 .layout_transition(100.)
                                 .exit_space(ExitSpace::Collapse)

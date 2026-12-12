@@ -301,7 +301,10 @@ impl Server {
                 return;
             }
         };
+         println!("{:?}",&v);
+         println!("{}{:?}","=".repeat(40),std::time::Instant::now());
         match v.get("type").and_then(|x| x.as_str()) {
+
             Some("selection") => {
                 if BUSY.swap(true, Ordering::SeqCst) {
                     // A pipeline is still running. Tell Photoshop instead of

@@ -1,0 +1,1 @@
+clean up ps-plugin after implement all basic feature

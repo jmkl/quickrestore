@@ -1,0 +1,17 @@
+{
+  "name": "ps-toolkit",
+  "version": "1.0.0",
+  "description": "Framework-free helpers for Adobe Photoshop UXP plugins: layers, text, smart objects, filters, gradients, export, sockets, ComfyUI.",
+  "type": "commonjs",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": ["src", "docs", "README.md"],
+  "sideEffects": false,
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": ["photoshop", "uxp", "batchplay", "adobe"],
+  "license": "MIT"
+}

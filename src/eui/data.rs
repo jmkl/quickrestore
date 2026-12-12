@@ -103,6 +103,7 @@ define_select!(
 #[derive(Clone)]
 pub enum ModelPathMessage {
     Update(TextField),
+    Save,
 }
 #[derive(Clone, Default)]
 pub struct ModelPath {
@@ -111,6 +112,9 @@ pub struct ModelPath {
 #[derive(Clone)]
 pub enum PromptsMessage {
     Update(TextField),
+    Add,
+    Select(usize),
+    Remove(usize),
 }
 #[derive(Clone, Default)]
 pub struct Prompts {
@@ -157,6 +161,7 @@ pub enum AppMessage {
     ColorSlider(RangeValue),
     Colors([Color; 3]),
     ColorDialog(bool),
+    OpenAccordion(usize),
 }
 #[derive(Clone)]
 pub enum TextureMessage {

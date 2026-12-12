@@ -104,11 +104,11 @@ async function appendTemplate(template_name, content, kcp) {
             padding: 30,
             fonts: kcp ? null : fonts,
             onProgress: (phase, detail) => {
-                sendStatus(`Processing te ${phase}: ${detail}`);
+                sendProgress(`Processing te ${phase}: ${detail}`);
             },
         });
     } catch (e) {
-        sendStatus(`failed at ${e}`);
+        sendProgress(`failed at ${e}`);
     }
 }
 
@@ -171,13 +171,13 @@ function connect() {
         (ws.readyState === WebSocket.OPEN ||
             ws.readyState === WebSocket.CONNECTING)
     ) {
-        updateStatus("already connected/connecting");
+        sendProgress("already connected/connecting");
         return;
     }
-    updateStatus("connecting...");
+    sendProgress("connecting...");
     ws = new WebSocket("ws://localhost:9001");
     ws.onopen = async () => {
-        updateStatus("connected");
+        sendProgress("connected");
         try {
             ws.send(JSON.stringify({ type: "connected", app: "photoshop" }));
         } catch (e) {}
@@ -248,24 +248,21 @@ function connect() {
                 queueAdjustment(msg);
                 break;
             case "abort":
-                updateStatus("aborted");
+                sendProgress("aborted");
                 setProcessing(false);
                 break;
         }
     };
     ws.onclose = () => {
-        updateStatus("disconnected");
+        sendProgress("disconnected");
         ws = null;
     };
     ws.onerror = () => {
-        updateStatus("connection error");
+        sendProgress("connection error");
     };
 }
 
-function updateStatus(text) {
-    const el = document.getElementById("status");
-    if (el) el.textContent = String(text);
-}
+
 
 // True when the active document has a real (non-empty) pixel selection.
 function hasPixelSelection() {
@@ -316,7 +313,7 @@ async function listenForSelectionChanges() {
         );
     } catch (e) {
         selectionListenerRegistered = false;
-        updateStatus(
+        sendProgress(
             "selection listener failed: " + (e && e.message ? e.message : e),
         );
     }
@@ -344,7 +341,7 @@ function setProcessing(on) {
             processing = false;
             if (pb) pb.disabled = false;
             if (cb) cb.disabled = false;
-            updateStatus("Timed out waiting for Rust (30s)");
+            sendProgress("Timed out waiting for Rust (30s)");
             processTimer = null;
         }, 30000);
     }
@@ -396,7 +393,7 @@ async function handleTool(tool) {
             try {
                 await doc.selection.deselect();
             } catch (e) {}
-            updateStatus("tool selected");
+            sendProgress("tool selected");
         },
         { commandName: "Tool Selection" },
     );
@@ -458,7 +455,7 @@ async function handleGetSelection() {
                             data: b64,
                         }),
                     );
-                    updateStatus("Processing...");
+                    sendProgress("Processing...");
                     setProcessing(true);
                 } else {
                     sendError("not connected");
@@ -528,7 +525,7 @@ async function handleSelectSubject() {
                             data: b64,
                         }),
                     );
-                    updateStatus("Selecting subject...");
+                    sendProgress("Selecting subject...");
                     setProcessing(true);
                 } else {
                     sendError("not connected");
@@ -603,7 +600,7 @@ async function handleLayerSubject() {
                             data: b64,
                         }),
                     );
-                    updateStatus("Selecting layer subject...");
+                    sendProgress("Selecting layer subject...");
                     setProcessing(true);
                 } else {
                     sendError("not connected");
@@ -664,8 +661,7 @@ async function handleLayerMask(msg) {
                 try {
                     maskData.dispose();
                 } catch (e) {}
-                updateStatus("subject mask applied");
-                sendStatus("subject mask applied");
+                sendProgress("subject mask applied");
                 sendToServer(JSON.stringify({ type: "done", message: "DONE" }));
                 setProcessing(false);
             },
@@ -673,6 +669,7 @@ async function handleLayerMask(msg) {
         );
     } catch (e) {
         setProcessing(false);
+        console.log(e);
         sendError(String(e && e.message ? e.message : e));
     }
 }
@@ -686,14 +683,7 @@ function sendToServer(data) {
     }
 }
 
-function sendStatus(text) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-        try {
-            ws.send(JSON.stringify({ type: "status", message: text }));
-        } catch (e) {}
-    }
-    updateStatus(text);
-}
+
 
 async function handlePutImage(msg) {
     try {
@@ -876,8 +866,7 @@ async function handlePutImage(msg) {
                         try {
                             maskData.dispose();
                         } catch (e) {}
-                        updateStatus("mask");
-                        sendStatus("masking complete");
+                        sendProgress("masking complete");
                         await sleep(3000);
                         // Resize the restored layer back to the original selection size.
                         try {
@@ -916,8 +905,7 @@ async function handlePutImage(msg) {
                                 );
                             }
                         } catch (e) {}
-                        updateStatus("scale to original");
-                        sendStatus("scale to original");
+                        sendProgress("scale to original");
                         sendToServer(
                             JSON.stringify({ type: "done", message: "DONE" }),
                         );
@@ -967,8 +955,7 @@ async function handlePutImage(msg) {
                         try {
                             maskData.dispose();
                         } catch (e) {}
-                        updateStatus("mask");
-                        sendStatus("mask");
+                        sendProgress("mask");
                         // Resize the restored layer back to the original selection size.
                         try {
                             const _layer = doc.layers.find(
@@ -1006,8 +993,7 @@ async function handlePutImage(msg) {
                                 );
                             }
                         } catch (e) {}
-                        updateStatus("scale to original");
-                        sendStatus("scale to original");
+                        sendProgress("scale to original");
                         sendToServer(
                             JSON.stringify({ type: "done", message: "DONE" }),
                         );
@@ -1545,7 +1531,7 @@ async function nudgeColorBalance(desc, item) {
         sendError(`adjust: ${item.channel} stayed at ${got} (wanted ${value})`);
         return;
     }
-    updateStatus(`${item.channel} ${value}`);
+    sendProgress(`${item.channel} ${value}`);
 }
 
 async function setAdjustment(to) {
@@ -1603,6 +1589,21 @@ async function handleBatchPlay(msg) {
     }
 }
 
+
+function updateStatus(text) {
+    const el = document.getElementById("status");
+    if (el) el.textContent = String(text);
+}
+function sendProgress(progress="processing", message) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+            ws.send(JSON.stringify({ type: progress, message }));
+        } catch (e) {}
+    }
+    updateStatus("progress: " + message);
+}
+
+
 function sendError(message) {
     if (ws && ws.readyState === WebSocket.OPEN) {
         try {
@@ -1616,7 +1617,7 @@ function handleFlyout(id) {
     switch (id) {
         case "connect": {
             if (ws && ws.readyState === WebSocket.OPEN) {
-                updateStatus("already connected");
+                sendProgress("already connected");
             } else {
                 connect();
             }

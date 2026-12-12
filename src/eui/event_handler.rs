@@ -1,4 +1,5 @@
 use crate::canvas::TemplateLine;
+use crate::config::{BackgroundRemovalModel, FaceRestoreModel, SubjectModel};
 use crate::eui::bridge;
 use crate::eui::data::Cmd;
 use crate::eui::data::*;
@@ -9,12 +10,16 @@ use crate::server::CanvasImage;
 use crate::server::Server;
 use crate::utils;
 use gui::prelude::*;
+use gui::widgets::TextField;
 use serde_json::{Value, json};
 impl AppPanel {
     pub fn handle_event(&mut self, msg: AppMessage) {
         match msg {
             AppMessage::Expand(bool) => {
                 self.expand_button = bool;
+            }
+            AppMessage::OpenAccordion(idx)=>{
+                self.open_accordion = std::array::from_fn(|i|i==idx);
             }
 
             AppMessage::ToggleWindowSize => {
@@ -63,6 +68,15 @@ impl AppPanel {
             AppMessage::Close => window().close(),
             AppMessage::Tab(tab) => {
                 self.render_preview();
+                // Re-sync the editable model folder from the saved config when
+                // the settings tab is opened, so a stale draft is never shown.
+                if tab == 3 && self.tab != 3 {
+                    self.setting_field
+                        .model_path
+                        .textfield
+                        .set_text(self.config.model_root().to_owned());
+                    self.model_note = None;
+                }
                 self.tab = tab
             }
             AppMessage::FaceRestore => {
@@ -73,14 +87,18 @@ impl AppPanel {
             }
             AppMessage::UpdateSettings(what) => {
                 match what {
-                    UpdateSettings::Upscale(upscale) => self.setting_field.upscale = upscale,
+                    UpdateSettings::Upscale(upscale) => {
+                        self.config.set_upscale(upscale);
+                    }
                     UpdateSettings::FaceRestore(fs) => match fs {
                         FaceRestoreMessage::Toggle => {
                             self.setting_field.face_restore.select_open =
                                 !self.setting_field.face_restore.select_open
                         }
                         FaceRestoreMessage::Select(pos) => {
-                            self.setting_field.face_restore.selected = pos;
+                            if let Some(model) = FaceRestoreModel::ALL.get(pos) {
+                                self.config.set_face_restore(*model);
+                            }
                             self.setting_field.face_restore.select_open = false;
                         }
                     },
@@ -90,7 +108,9 @@ impl AppPanel {
                                 !self.setting_field.bg_removal.select_open
                         }
                         BGRemovalMessage::Select(pos) => {
-                            self.setting_field.bg_removal.selected = pos;
+                            if let Some(model) = BackgroundRemovalModel::ALL.get(pos) {
+                                self.config.set_background_removal(*model);
+                            }
                             self.setting_field.bg_removal.select_open = false;
                         }
                     },
@@ -100,7 +120,9 @@ impl AppPanel {
                                 !self.setting_field.select_subject_model.select_open
                         }
                         SelectSubjectModelMessage::Select(pos) => {
-                            self.setting_field.select_subject_model.selected = pos;
+                            if let Some(model) = SubjectModel::ALL.get(pos) {
+                                self.config.set_subject_model(*model);
+                            }
                             self.setting_field.select_subject_model.select_open = false;
                         }
                     },
@@ -108,13 +130,40 @@ impl AppPanel {
                         PromptsMessage::Update(text_field) => {
                             self.setting_field.prompts.textfield = text_field;
                         }
+                        PromptsMessage::Add => {
+                            let text = self.setting_field.prompts.textfield.text().trim().to_owned();
+                            if !text.is_empty() {
+                                let index = self.config.load().get().len();
+                                self.config.add(text);
+                                self.setting_field.prompts.textfield = TextField::new("");
+                                self.prompt_selected = Some(index);
+                            }
+                        }
+                        PromptsMessage::Select(index) => {
+                            if let Some(prompt) = self.config.load().get().get(index) {
+                                gui::core::set_clipboard_text(prompt);
+                                self.prompt_selected = Some(index);
+                            }
+                        }
+                        PromptsMessage::Remove(index) => {
+                            self.config.remove(index);
+                            self.prompt_selected = match self.prompt_selected {
+                                Some(selected) if selected == index => None,
+                                Some(selected) if selected > index => Some(selected - 1),
+                                other => other,
+                            };
+                        }
                     },
                     UpdateSettings::ModelPath(model_path_message) => match model_path_message {
                         ModelPathMessage::Update(text_field) => {
                             self.setting_field.model_path.textfield = text_field;
+                            self.model_note = None;
                         }
+                        ModelPathMessage::Save => self.apply_model_root(),
                     },
                 }
+                // Push the current settings to the server for the next request.
+                Server::set_options(self.config.options());
                 self.show_webpanel = false;
             }
             AppMessage::EscapeKey => {

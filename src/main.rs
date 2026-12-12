@@ -48,7 +48,7 @@ fn main() -> anyhow::Result<()> {
             no_shadow: true,
             ..Default::default()
         },
-        AppPanel::new(status_rx, remapme_tx, cmd_tx),
+        AppPanel::new(status_rx, remapme_tx, cmd_tx, config),
     )?;
     Ok(())
 }
